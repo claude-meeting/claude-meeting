@@ -18,6 +18,13 @@ public struct EngineStatus: Decodable, Equatable {
     public var problems: [String] = []
     /// "call" or "room" while recording (bin/autopilot.py RecordingMode), else empty.
     public var mode = ""
+    /// Do not disturb (app/lib/dnd.py): notifications are off now; why ("manual", "sharing", "presenting", "room");
+    /// [notify] dnd_mode ("auto" or "manual"); the manual switch; what was seen on screen ("owner: title").
+    public var dnd = false
+    public var dnd_why = ""
+    public var dnd_mode = "auto"
+    public var dnd_manual = false
+    public var dnd_detail = ""
     public var updated: Double = 0
 
     public init() {}
@@ -41,12 +48,56 @@ public struct EngineStatus: Decodable, Equatable {
         asr_missing = get(.asr_missing, "")
         problems = get(.problems, [])
         mode = get(.mode, "")
+        dnd = get(.dnd, false)
+        dnd_why = get(.dnd_why, "")
+        dnd_mode = get(.dnd_mode, "auto")
+        dnd_manual = get(.dnd_manual, false)
+        dnd_detail = get(.dnd_detail, "")
         updated = get(.updated, 0)
     }
 
     private enum Key: String, CodingKey {
         case recording, title, started_at, auto, manual, paused, processing, notes, meetings_dir, language,
-             open_viewer, asr_missing, problems, updated, mode
+             open_viewer, asr_missing, problems, updated, mode, dnd, dnd_why, dnd_mode, dnd_manual, dnd_detail
+    }
+}
+
+/// Do not disturb ([notify] dnd_*, app/lib/dnd.py): what Settings offers, and what the menu and the live-notes window
+/// show. "Off" means no notification and no sound at all, the engine's own notices too, except the ticked categories.
+public enum DoNotDisturb {
+    /// [notify] dnd_auto_when: the situations that turn notifications off in auto mode (all three by default).
+    public static let situations = ["sharing", "room", "presenting"]
+    /// The engine's own notices (dnd.SYSTEM), after the content kinds of [notify] types.
+    public static let systemCategories = ["recording", "problem", "done"]
+    public static let contentKinds = ["heard_name", "question_to_me", "mention", "my_todo", "explain",
+                                      "decision", "deadline", "risk", "other_todo"]
+    /// Every category an exception can name ([notify] dnd_auto_allow, dnd_manual_allow).
+    public static var categories: [String] { contentKinds + systemCategories }
+
+    /// The Strings key of a category's name.
+    public static func label(_ category: String) -> String {
+        systemCategories.contains(category) ? "dnd_cat_\(category)" : "n_\(category)"
+    }
+
+    /// What to show: `label` (nil while notifications are on), its reason, and in manual mode the switch: its title
+    /// and the command it sends to the engine.
+    public struct Bar: Equatable {
+        public let label: String?
+        public let reason: String?
+        public let switchTitle: String?
+        public let command: String?
+
+        public init(label: String?, reason: String?, switchTitle: String?, command: String?) {
+            self.label = label; self.reason = reason; self.switchTitle = switchTitle; self.command = command
+        }
+    }
+
+    public static func bar(_ s: EngineStatus) -> Bar {
+        let manual = s.dnd_mode == "manual"
+        let reason = s.dnd && !s.dnd_why.isEmpty ? "dnd_why_\(s.dnd_why)" : nil
+        return Bar(label: s.dnd ? "dnd_active" : nil, reason: reason,
+                   switchTitle: manual ? (s.dnd_manual ? "dnd_turn_off" : "dnd_turn_on") : nil,
+                   command: manual ? (s.dnd_manual ? "dnd_off" : "dnd_on") : nil)
     }
 }
 
@@ -100,6 +151,12 @@ public enum UserConfig {
             }
         }
         return line
+    }
+
+    /// A pasted token without any whitespace: one copied from `claude setup-token` in a terminal can be wrapped
+    /// onto two lines (the engine leaves it out too).
+    public static func token(_ typed: String) -> String {
+        String(typed.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.map(Character.init))
     }
 
     public static func path(_ section: String, _ key: String, default fallback: String, file: URL = UserConfig.file) -> String {

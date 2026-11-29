@@ -18,6 +18,10 @@ from pathlib import Path
 import speakers
 
 RECORDING_OVERRIDES = {"transcription.model": "small", "summarization.engine": "none"}
+# Minutes' own "processing complete" notification is off ([notifications] completion_enabled, Minutes'
+# NotificationsConfig), in the user's Minutes config (tools/setup_minutes.py) and in every recording we start: the
+# engine announces every new meeting file itself (bin/autopilot.py MeetingRecord), and keeps to do not disturb.
+RECORDING_NOTICES = {"notifications.completion_enabled": False}
 
 
 def model_file(minutes_text, model):

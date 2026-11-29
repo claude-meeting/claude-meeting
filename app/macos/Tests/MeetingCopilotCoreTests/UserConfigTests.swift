@@ -87,6 +87,12 @@ final class UserConfigTests: XCTestCase {
         XCTAssertEqual(UserConfig.path("a", "b", default: "~/d", file: dir.appendingPathComponent("absent.toml")), home + "/d")
     }
 
+    func testAPastedTokenLosesTheWhitespaceInsideIt() {
+        // Copied from `claude setup-token` in a terminal: wrapped onto two lines, indented, with a trailing return.
+        XCTAssertEqual(UserConfig.token("  sk-ant-oat01-abcdef\n  ghijkl mnop\t\r\n"), "sk-ant-oat01-abcdefghijklmnop")
+        XCTAssertEqual(UserConfig.token(" \n "), "")
+    }
+
     func testDefaultFileIsTheUserConfig() {
         XCTAssertEqual(UserConfig.file.path,
                        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/meeting-copilot/config.toml").path)

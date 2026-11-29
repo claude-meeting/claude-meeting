@@ -2,6 +2,97 @@
 
 The project's public history starts here, with its first public release.
 
+## v0.1.22 (2026-11-29)
+
+- **Fewer of your lines cut mid-sentence or left as a word or two**: the live transcript ended a line after 0.4 s of
+  silence, so every breath cut a sentence in two, and the short pieces were often misheard. On your microphone in a
+  call, a line now ends after 0.5 s, and a short one (under 2 s of speech) waits up to 1.5 s for you to go on and is
+  then transcribed together with the rest, the pause between them left out, unless the call was talking meanwhile
+  (its echo); each part is still checked on its own (echo, your voiceprint, your level), a short one with your
+  voiceprint too.
+  On a public meeting test set, the character error rate went from 8.7 % to 8.1 %, segments of a second or less fell
+  from 28 % to 19 % and cuts inside a sentence from 17 % to 13 %; your line shows about 0.4 s later (median). The
+  call's voices and room mode, with several people on one track, are cut as before, so one person's words do not
+  run into the next person's line.
+- **Two languages, Chinese and English** (`[bilingual]`, Settings → Two languages; each part on by default and on
+  its own):
+  - **Answers to read out**: a question asked in another language than yours gets an answer in that language, in
+    short spoken sentences, and below it the same in your language. The answer card shows the one to read out larger,
+    the gloss smaller. A question in your own language gets one answer, as before.
+  - **Subtitles**: what the others say in another language is translated into yours a few seconds later and shown
+    under their line, smaller. Your own lines and lines already in your language are not sent; the fast model
+    translates a few lines at a time (one call every 4 seconds or 8 lines, only while others talk in another
+    language).
+  - **Notes in two languages**: the summary, every item and every explanation once more in the second language,
+    in the same call to the model.
+  - `second_language = "auto"`: the other one of Chinese and English, in a meeting held in another language than
+    yours; a meeting in your own language stays as it is and costs nothing more. Or pick English, Traditional or
+    Simplified Chinese, then written in every meeting.
+  - *Translations* at the top of the live-notes window folds all of it away for now, without changing the settings.
+- **The language spoken in meetings** (`[asr] language`, Settings → Recording): `auto` (default) starts in your
+  language and tells speech recognition English once most of the recent lines are English, Chinese again once most
+  are Chinese; or fix it to Chinese, English, or Chinese and English mixed (English words kept in English). On a
+  public set of Mandarin-English conversations (ASCEND), errors on English speech went from 21.2 % to 19.6 % with
+  `auto`, Chinese unchanged (8.8 %); `mixed` is best on lines that switch languages (9.1 % against 9.6 %).
+- **Do not disturb**: no notification pops up and no sound plays, the assistant's own notices included (recording
+  started or stopped, call audio lost, notes paused, meeting notes ready...), except the categories you tick. By
+  default it turns on by itself while you share your screen in a call app or a browser, while Keynote or PowerPoint
+  plays a full-screen slide show, and during a room-mode meeting, and turns off when that ends; or choose a
+  one-click switch in the menu and the live-notes window. Everything still goes into the live notes, problems
+  show quietly at the top of the menu and of the live-notes window, and "meeting notes ready" waits until do not
+  disturb ends. A recording's first notices wait a few seconds for the screen to be checked, so "recording started"
+  does not pop up on a screen you are already sharing. Screen sharing and slide shows are recognised
+  from on-screen window titles while recording with screen capture and live transcription on, and after a meeting
+  only while a share seen as it ended goes on (a browser only by its own sharing bar, and nothing without the Screen
+  Recording permission); the titles are best guesses, and `[notify] sharing_titles` adds more.
+  A room meeting's do not disturb lasts through a moment when Minutes' status is off, and no more than a few minutes
+  past the recording's end, whatever is still being written. Settings → Do not disturb, or `[notify] dnd_*` in
+  [the settings guide](docs/configuration.md#do-not-disturb).
+- **One "meeting notes ready" for every meeting, from the assistant**: Minutes' own "processing complete" banner is
+  turned off in Minutes' settings (by the installer and the setup guide), because the assistant now announces
+  every new meeting file itself, whoever started or stopped the recording, and that announcement respects do not
+  disturb. It says "ready" only once the summary is written: a summary that fails is tried again, and if it keeps
+  failing the notice says so (a separate notice from "ready" when several waited, naming every meeting). A live
+  transcript that is no longer being written holds it a few minutes at most (half an hour if it is still written).
+- **A call recording is stopped with its call even when Minutes' status hiccups**: when Minutes said "not
+  recording" for a moment (or did not answer) during a recording started for a call or from the menu, the same
+  recording, back, was taken for one started in Minutes itself and went on after the call. A "not recording" now
+  counts only once it lasts a few looks, for a recording started in Minutes too (whose screen capture was stopped,
+  and over which a call's auto start could start another), and a recording is told apart from the next by its
+  start as Minutes counts it (not by its track files, which Minutes makes again on a device change, or late); a
+  start counted anew mid-recording (a device change, the Mac asleep) is still the same recording. The same
+  recording back within two minutes is taken back as it was (one whose status lagged after the engine started it
+  too), with its mode (a room you chose stays one, also when you chose it during the gap), and a Stop
+  pressed in that gap is carried out when it shows again (if it does not, or another recording comes first, you are
+  told nothing was stopped). During the gap the screen is not captured, nothing is started over it (a Start from
+  the menu, or the next call's automatic start, waits until Minutes has said "not recording" a few times in a row,
+  and you are told when a Start is not carried out; a call counts as the next one only once the microphone was free
+  as long as before an automatic stop, with no browser still holding a web call: unmuting is no new call), and no
+  daily clean-up or call-gap fill runs beside it. One stopped and started again in Minutes is a new
+  recording of Minutes' own, with Minutes' start, which the engine does not stop; the one that ended there is
+  followed for its own meeting file like one the engine stopped (found by its first start, the closest file, never
+  the next recording's), and its meeting is ended as usual, also when the two minutes run out just as another
+  recording begins; a next recording whose track files the transcript took up a moment early keeps its transcript,
+  and one started in Minutes while the last one's transcript is still being written gets its own. When Minutes
+  makes a recording's track files anew, the screen captured until then still gets its review video. A recording
+  stopped in Minutes during a call is no longer started again at once by the engine.
+- **The model's sign-in no longer lapses unseen**: Settings takes a long-lived Claude token (`claude setup-token`, a
+  year), kept in the login keychain and handed to Claude Code; Claude Code's own sign-in stays the default. A call
+  refused for its sign-in or token now shows as a problem although `claude auth status` still says signed in, and a
+  saved token is tried with a short call; the problem clears once a call works again (a short call tries after 1,
+  5, then 30 minutes, from the start at each meeting), and a keychain that stays locked is said too. A token wrapped onto two lines when copied is taken as one. Problems (the
+  model's sign-in, lost call audio, a stopped transcript) stay at the top of the live-notes window as long as they
+  last.
+- **Room mode gets a live transcript in an in-person meeting** (#7): while nothing played on the Mac, Minutes wrote no
+  live audio at all (it waits for a first frame of system audio), so room mode had no live notes. The engine now
+  plays a second of digital silence (inaudible) when the live files are still empty, or not there at all, a few
+  seconds into a room recording; in a call, whose app plays the call, only after half a minute of empty files (the
+  play can pull Bluetooth headphones over to the Mac). If they stay empty, the warning says that no audio is
+  reaching the live transcript; when audio comes later, live transcription starts again and the warning goes.
+- **Siri, dictation and spoken text no longer count as a call** (#8): macOS reports its speech service as
+  `com.apple.CoreSpeech`, which a case-sensitive check took for a call app, turning a room into a call and then
+  stopping it. Apps are now compared in any case; VoiceOver and speech synthesis are ignored too.
+
 ## v0.1.21 (2026-11-25)
 
 - **A call whose audio is not recorded is caught and handled**: a call's audio that never reached the recording (not

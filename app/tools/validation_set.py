@@ -133,6 +133,9 @@ def build(args):
     print(f"{len(segments)} segments in {args.minutes} min from {args.start / 60:.1f} min")
 
     tr = asr.Transcriber()
+    # The language each model was always told here (Chinese, or English for an English setup), whatever [asr] language
+    # says: the reference outputs must not change with it.
+    tr.set_language("en" if tr.family == "en" else "zh")
     for seg in segments:
         audio = asr.load_track(str(out / seg["clip"]))
         secs = len(audio) / asr.SAMPLE_RATE

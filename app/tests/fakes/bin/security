@@ -1,0 +1,31 @@
+#!/bin/bash
+# Fake security: the long-lived Claude token in the keychain is $MC_FAKE_DIR/keychain-token (if it exists).
+#   find-generic-password ... [-w]   the token (with -w), or exit 44 when there is none
+#   -i                               commands on stdin: add-generic-password ... -w "<token>" saves it
+#   delete-generic-password ...      removes it
+# $MC_FAKE_DIR/keychain-locked: finds nothing (exit 36); keychain-delay: finds after that many seconds;
+# keychain-add-fails: an add refused as macOS does it, with exit 0 and no "error" in the message.
+[ -n "$MC_FAKE_DIR" ] || exit 1
+printf 'security\t["%s"]\n' "$1" >> "$MC_FAKE_DIR/calls.log"      # never the token: it is not an argument
+store="$MC_FAKE_DIR/keychain-token"
+case "$1" in
+  find-generic-password)
+    [ -f "$MC_FAKE_DIR/keychain-delay" ] && sleep "$(cat "$MC_FAKE_DIR/keychain-delay")"
+    [ -f "$MC_FAKE_DIR/keychain-locked" ] && { echo "security: User interaction is not allowed." >&2; exit 36; }
+    [ -f "$store" ] || { echo "security: The specified item could not be found in the keychain." >&2; exit 44; }
+    for a in "$@"; do [ "$a" = "-w" ] && cat "$store"; done
+    exit 0 ;;
+  -i)
+    line=$(cat)
+    if [ -f "$MC_FAKE_DIR/keychain-add-fails" ]; then
+      echo "security: SecKeychainItemCreateFromContent (<default>): User interaction is not allowed." >&2
+      exit 0
+    fi
+    case "$line" in
+      add-generic-password*) printf '%s\n' "$line" | sed -n 's/.* -w "\([^"]*\)".*/\1/p' > "$store" ;;
+    esac
+    exit 0 ;;
+  delete-generic-password)
+    rm -f "$store"; exit 0 ;;
+esac
+exit 0

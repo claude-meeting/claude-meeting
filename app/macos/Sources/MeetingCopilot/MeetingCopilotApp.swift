@@ -338,6 +338,16 @@ struct MenuContent: View {
         let s = engine.status
         VStack(alignment: .leading, spacing: 10) {
             statusLine
+            if let label = DoNotDisturb.bar(s).label, engine.reachable {
+                // Do not disturb: no notification pops up; problems are listed below instead.
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(L.t(label), systemImage: "moon.fill").font(.callout).foregroundStyle(.indigo)
+                    if let reason = DoNotDisturb.bar(s).reason {
+                        Text(L.t(reason)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .help(s.dnd_detail)
+            }
             ForEach(s.problems, id: \.self) { p in
                 Label(p, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -370,6 +380,10 @@ struct MenuContent: View {
             }
             Button(s.paused ? L.t("resume_auto") : L.t("pause_auto"), systemImage: s.paused ? "play.circle" : "pause.circle") {
                 engine.send(s.paused ? "resume_auto" : "pause_auto")
+            }
+            if let command = DoNotDisturb.bar(s).command, let title = DoNotDisturb.bar(s).switchTitle {
+                // [notify] dnd_mode = "manual": one click turns every notification off (or back on).
+                Button(L.t(title), systemImage: s.dnd_manual ? "moon.fill" : "moon") { engine.send(command) }
             }
             Button(L.t("meetings_folder"), systemImage: "folder") { engine.openMeetingsFolder() }
             Button(L.t("settings"), systemImage: "gearshape") { openSettings() }

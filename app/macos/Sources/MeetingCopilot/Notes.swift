@@ -59,6 +59,17 @@ struct RecordingControls: View {
             .padding(.horizontal, 14).padding(.vertical, 6)
             .background(Color.orange.opacity(0.15))
         }
+        // What stops the notes or the recording (the model's sign-in expired, 2026-11-20: five meetings without
+        // notes, the menu's warning unseen): shown here as long as it lasts, not only once as a notification.
+        ForEach(engine.reachable ? s.problems : [], id: \.self) { p in
+            Label(p, systemImage: "exclamationmark.triangle.fill")
+                .font(.callout).foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14).padding(.vertical, 6)
+                .background(Color.red.opacity(0.12))
+                .textSelection(.enabled)
+        }
         HStack(spacing: 10) {
             if !engine.reachable {
                 Label(L.t("offline"), systemImage: "bolt.horizontal.circle").foregroundStyle(.secondary)
@@ -83,6 +94,7 @@ struct RecordingControls: View {
             }
             Spacer()
             if engine.reachable {
+                DoNotDisturbControl(engine: engine)
                 Button(L.t(bar.action), systemImage: s.recording ? "stop.circle" : "record.circle") {
                     engine.send(bar.action)
                 }
@@ -90,6 +102,42 @@ struct RecordingControls: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
+        // While do not disturb is on, problems are not notified: this window and the menu show them.
+        if engine.reachable && !s.problems.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(s.problems, id: \.self) { p in
+                    Label(p, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.bottom, 6)
+        }
+    }
+}
+
+/// Do not disturb in the live-notes window: in manual mode its switch; in auto mode a sign while it has turned the
+/// notifications off (and why).
+struct DoNotDisturbControl: View {
+    @ObservedObject var engine: Engine
+
+    var body: some View {
+        let s = engine.status
+        let dnd = DoNotDisturb.bar(s)
+        if let command = dnd.command, let title = dnd.switchTitle {
+            Toggle(isOn: Binding(get: { s.dnd_manual }, set: { _ in engine.send(command) })) {
+                Label(L.t("dnd_short"), systemImage: s.dnd ? "moon.fill" : "moon")
+            }
+            .toggleStyle(.button).controlSize(.small)
+            .help(L.t(title))
+        } else if let label = dnd.label {
+            Label(L.t(label), systemImage: "moon.fill")
+                .font(.callout)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.indigo.opacity(0.18), in: Capsule())
+                .help([dnd.reason.map { L.t($0) }, s.dnd_detail.isEmpty ? nil : s.dnd_detail]
+                    .compactMap { $0 }.joined(separator: "\n"))
+        }
     }
 }
 
@@ -102,6 +150,8 @@ struct NotesView: View {
     var recent: () -> [RecentNote] = { [] }
     var open: (URL?) -> Void = { _ in }
     @AppStorage("highlightsOnly") private var highlightsOnly = false
+    /// Subtitles, glosses and the second language shown ([bilingual]); off folds them away for now, settings unchanged.
+    @AppStorage("showTranslations") private var showTranslations = true
     @AppStorage("historyShown") private var historyShown = false
     @State private var follow = true
     @State private var meetings: [RecentNote] = []
@@ -166,6 +216,8 @@ struct NotesView: View {
                         .font(.headline).lineLimit(1)
                     Spacer()
                     Button(L.t("speakers_button"), systemImage: "person.2") { openSpeakers() }.controlSize(.small)
+                    Toggle(L.t("show_translations"), isOn: $showTranslations).toggleStyle(.switch).controlSize(.small)
+                        .help(L.t("show_translations_help"))
                     Toggle(L.t("highlights_only"), isOn: $highlightsOnly).toggleStyle(.switch).controlSize(.small)
                     Toggle(L.t("follow"), isOn: $follow).toggleStyle(.switch).controlSize(.small)
                 }
@@ -184,7 +236,7 @@ struct NotesView: View {
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(visible) { entry in
-                                    BlockView(block: entry.block).id(entry.id)
+                                    BlockView(block: entry.block, second: showTranslations).id(entry.id)
                                 }
                                 Color.clear.frame(height: 1).id("end")
                             }
@@ -206,12 +258,30 @@ struct NotesView: View {
     }
 
     private var visible: [NoteEntry] {
-        highlightsOnly ? model.blocks.filter { $0.block.isHighlight } : model.blocks
+        model.blocks.filter {
+            if highlightsOnly && !$0.block.isHighlight { return false }
+            if case .translation = $0.block { return showTranslations }
+            return true
+        }
     }
 }
 
 struct BlockView: View {
     let block: NoteBlock
+    /// Show the second language: subtitles, an answer's gloss, the second line of items and the summary.
+    var second = true
+
+    /// The block's text and, when shown, its second language under it, smaller and fainter.
+    @ViewBuilder
+    private func twoLanguages(_ s: String, font: Font = .callout) -> some View {
+        let parts = Bilingual.split(s)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(markdown(parts.main)).font(font)
+            if second, let other = parts.second {
+                Text(markdown(other)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
 
     var body: some View {
         switch block {
@@ -233,23 +303,45 @@ struct BlockView: View {
                     .frame(minWidth: 52, alignment: .leading)
                 Text(text).font(.callout)
             }
+        case .translation(let time, let speaker, let text):
+            // Under its line, lined up with the line's text: the time and speaker columns are the line's own,
+            // hidden, so they are as wide as above whatever the name.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(time).font(.caption.monospacedDigit()).hidden()
+                Text(speaker).font(.callout.bold()).hidden()
+                    .frame(minWidth: 52, alignment: .leading)
+                    .overlay(alignment: .trailing) { Text(Bilingual.mark).font(.callout).foregroundStyle(.tertiary) }
+                Text(text).font(.caption).foregroundStyle(.secondary)
+            }
         case .answer(let heading, let body):
+            let head = Bilingual.heading(heading)
+            let parts = head.twoLanguages ? Bilingual.gloss(body) : (readOut: body, gloss: nil, note: nil)
             VStack(alignment: .leading, spacing: 4) {
-                Text(heading).font(.callout.bold())
-                if !body.isEmpty { Text(markdown(body)).font(.callout) }
+                Text(head.text).font(.callout.bold())
+                if let gloss = parts.gloss {          // asked in another language: read this out, the gloss below
+                    Text(markdown(parts.readOut)).font(.body)
+                    if second { Text(markdown(gloss)).font(.caption).foregroundStyle(.secondary) }
+                    if let note = parts.note { Text(markdown(note)).font(.callout) }
+                } else if !body.isEmpty {
+                    Text(markdown(body)).font(.callout)
+                }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(heading.hasPrefix("❓") ? Color.orange.opacity(0.14) : Color.accentColor.opacity(0.10),
                         in: RoundedRectangle(cornerRadius: 8))
         case .item(let s):
-            Text(markdown(s)).font(.callout)
+            twoLanguages(s)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(NotesParser.isMine(s) ? Color.yellow.opacity(0.18) : Color.secondary.opacity(0.08),
                             in: RoundedRectangle(cornerRadius: 6))
         case .summary(let s):
-            Text(markdown("**\(L.t("summary"))**　\(s)")).font(.callout).foregroundStyle(.secondary)
+            let parts = Bilingual.split(s)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(markdown("**\(L.t("summary"))**　\(parts.main)")).font(.callout).foregroundStyle(.secondary)
+                if second, let other = parts.second { Text(markdown(other)).font(.caption).foregroundStyle(.tertiary) }
+            }
         case .info(let s):
             Text(s).font(.caption).foregroundStyle(.secondary)
         case .text(let s):

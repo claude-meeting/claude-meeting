@@ -10,6 +10,8 @@ Sets in ~/.config/minutes/config.toml, keeping every other line as it is:
       (noticeably more accurate than the legacy engine)
   [live_transcript] recording_sidecar = false   while [asr] live is on: our own live transcription replaces
       Minutes' during a recording
+  [notifications] completion_enabled = false   Minutes' own "processing complete" banner: the engine announces every
+      new meeting file itself, and keeps to do not disturb (bin/autopilot.py MeetingRecord)
 
 The file as it was before the first change is kept next to it as config.toml.pre-meeting-copilot,
 and the keys written here are recorded in ~/.config/meeting-copilot/minutes-managed.json, so a key
@@ -19,7 +21,7 @@ Usage: setup_minutes.py [--dry-run]     apply the settings
        setup_minutes.py --undo          put them back (uninstall)
        setup_minutes.py --recording-config <file>
                                         write Minutes' config for a recording we start (lib/minutes_record.py):
-                                        exit 1, writing nothing, when Minutes' own transcript is the record
+                                        exit 1, writing nothing, when Minutes' config cannot be read
        setup_minutes.py --recording-model-missing
                                         print the Whisper model that config asks for when it is not installed
 """
@@ -110,7 +112,8 @@ def wanted_settings(cfg):
     keep = bool(cfg.get("privacy", {}).get("store_voiceprints"))
     wanted = {"recording.capture_backend": "core-audio-tap", "recording.sources.call": "auto",
               "screen_context.enabled": True, "screen_context.keep_after_summary": True,
-              "voice.store_meeting_embeddings": keep, "voice.retain_non_self_embeddings": keep}
+              "voice.store_meeting_embeddings": keep, "voice.retain_non_self_embeddings": keep,
+              **minutes_record.RECORDING_NOTICES}       # Minutes' own "processing complete": the engine says it
     # `minutes devices` prints "Name (48000Hz, 1 ch)"; Minutes wants just the name.
     mic = re.sub(r"\s*\(\d+Hz, \d+ ch\)$", "", cfg.get("audio", {}).get("mic_device", "") or "").strip()
     if mic:
@@ -180,15 +183,18 @@ def _drop_added_sections(text, keys, original):
 
 
 def recording_config(out):
-    """Minutes' config for a recording we start: the user's, with a lighter pass after it stops, since our own
-    transcript replaces Minutes' (minutes_record.RECORDING_OVERRIDES). False, writing nothing, without a live
-    transcript of ours to take its place, or with a config that cannot be read."""
-    if not config.load().get("asr", {}).get("live", True):
-        return False
+    """Minutes' config for a recording we start: the user's, without Minutes' own "processing complete" notification
+    (minutes_record.RECORDING_NOTICES: our own "meeting notes ready" says it, and keeps to do not disturb), and with
+    a lighter pass after it stops, since our own transcript replaces Minutes' (minutes_record.RECORDING_OVERRIDES),
+    when there is a live transcript of ours to take its place. False, writing nothing, with a config that cannot be
+    read."""
     text = _read()
     if text is None:
         return False
-    for dotted, value in minutes_record.RECORDING_OVERRIDES.items():
+    overrides = dict(minutes_record.RECORDING_NOTICES)
+    if config.load().get("asr", {}).get("live", True):
+        overrides.update(minutes_record.RECORDING_OVERRIDES)
+    for dotted, value in overrides.items():
         if dotted == "transcription.model" and not minutes_record.model_installed(minutes_record.model_file(text, value)):
             continue                          # not installed (yet): the user's own model, or the job would fail
         section, key = dotted.rsplit(".", 1)

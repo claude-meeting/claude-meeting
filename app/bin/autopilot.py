@@ -31,6 +31,7 @@ BASE = Path(__file__).resolve().parents[1]          # the app/ directory, wherev
 sys.path.insert(0, str(BASE / "lib"))
 import config  # noqa: E402
 import control  # noqa: E402
+import dnd  # noqa: E402
 import i18n  # noqa: E402
 import llm  # noqa: E402
 import minutes_record  # noqa: E402
@@ -63,6 +64,7 @@ OSASCRIPT = config.tool("osascript", "/usr/bin/osascript")
 PGREP = config.tool("pgrep", "/usr/bin/pgrep")
 LAUNCHCTL = config.tool("launchctl", "/bin/launchctl")
 PMSET = config.tool("pmset", "/usr/bin/pmset")
+AFPLAY = config.tool("afplay", "/usr/bin/afplay")
 os.environ["MINUTES_APP"] = str(config.minutes_app(CFG))   # the config wins over the value baked into the plist
 MIC_USERS = config.tool("mic-users", BASE / "bin" / "mic-users")
 SCREEN_OCR = config.tool("screen-ocr", BASE / "bin" / "screen-ocr")
@@ -82,6 +84,7 @@ CONSENT_REMINDER = CFG["privacy"]["consent_reminder"]
 SHOW_TRANSCRIPT = CFG["copilot"].get("show_transcript", True)
 INSTANT_TRIGGERS = set(CFG["copilot"].get("instant_triggers", ["name", "question", "every_line"]))
 EXPLAIN = CFG.get("explain", {})
+BILINGUAL = config.bilingual(CFG)                         # [bilingual]: answers, subtitles, notes
 NOTIFY_TYPES = set(CFG.get("notify", {}).get("types", []))
 NOTIFY_MIN_GAP = CFG.get("notify", {}).get("min_gap_secs", 0)
 NOTIFY_SOUNDS = CFG.get("notify", {}).get("sounds", {})
@@ -114,20 +117,26 @@ COOLDOWN_SECS = CFG["autopilot"]["cooldown_secs"]         # after stopping, igno
 TICK_SECS = CFG["copilot"]["tick_secs"]                   # copilot cadence while recording
 CONTEXT_MINUTES = CFG["copilot"]["context_minutes"]       # transcript window sent as context
 START_GRACE_SECS = 15     # ignore "not recording" this long after we start one
+STATUS_FLAP_POLLS = 3     # "not recording" for a recording in progress: stopped only once said this many times in a row
+TAKE_BACK_SECS = 120      # a recording of ours that ended in Minutes, back (same start) within this long, is ours
+START_MATCH_SECS = 3      # Minutes' start of one recording, read at two looks, differs by up to this (jitter)
+EARLY_SECS = 30           # ...and may move later while its duration is under this (see recording_match)
 
 # Known Whisper hallucinations on silence/noise.
 from text import MINUTES_EXACT, is_hallucination  # noqa: E402
 
-# Mic users that are not calls.
-IGNORE_PREFIXES = (
+# Mic users that are not calls, compared in lower case: macOS reports com.apple.CoreSpeech (Siri, dictation, `say`;
+# issue #8: in mixed case it was taken for a call app, turning a room into a call and stopping it).
+IGNORE_PREFIXES = tuple(p.lower() for p in (
     "com.useminutes",            # Minutes itself
     "com.meeting-copilot",       # the Mac app recording the voiceprint, and our own helpers
     "com.anthropic",             # Claude dictation / voice
     "com.apple.siri", "com.apple.assistant", "com.apple.SpeechRecognitionCore",
-    "com.apple.dictation", "com.apple.corespeech", "com.apple.accessibility",
+    "com.apple.dictation", "com.apple.CoreSpeech", "com.apple.speech", "com.apple.accessibility",
+    "com.apple.VoiceOver",
     "com.apple.Sound-Settings", "com.apple.systempreferences", "com.apple.settings",  # input level meter
-) + tuple(CFG["autopilot"]["ignore_apps"])
-IGNORE_SUBSTRINGS = ("/Minutes.app/", "corespeechd", "/claude", "assistantd")
+    *CFG["autopilot"]["ignore_apps"]))
+IGNORE_SUBSTRINGS = ("/minutes.app/", "corespeechd", "/claude", "assistantd")
 
 APP_NAMES = {
     "us.zoom.xos": "Zoom", "com.microsoft.teams2": "Teams", "com.microsoft.teams": "Teams",
@@ -259,18 +268,30 @@ def stem_born():
         return None
 
 
+def session_born(session):
+    """When the stem files of live session `session` ("rec-<epoch>", LiveASR.current_session) were made; -inf when
+    there is none."""
+    try:
+        return float(session.split("-", 1)[1])
+    except (AttributeError, IndexError, ValueError):
+        return float("-inf")
+
+
 def recording_started_at():
     """When the current recording began: the mic stem's creation time, else now."""
     born = stem_born()
     return time.time() if born is None else born
 
 
-def model_problem():
-    """None when the model can be reached; otherwise why notes and explanations can't run."""
-    problem = LLM.problem()
+def model_problem(wait=False):
+    """None when the model can be reached; otherwise why notes and explanations can't run. What is known now: the
+    provider's checks run in the background (`wait`: for them)."""
+    problem = LLM.problem(wait=wait)
     if not problem:
         return None
-    text = LANG.t({"missing": "n_claude_missing", "signed_out": "n_claude_signed_out", "no_url": "n_llm_no_url",
+    text = LANG.t({"missing": "n_claude_missing", "signed_out": "n_claude_signed_out",
+                   "token_rejected": "n_claude_token_rejected", "keychain_locked": "n_claude_keychain_locked",
+                   "env_token_rejected": "n_claude_env_token_rejected", "no_url": "n_llm_no_url",
                    "no_model": "n_llm_no_model", "rejected": "n_llm_rejected", "failing": "n_llm_failing",
                    "unknown_provider": "n_llm_unknown"}[problem])
     return text + (" " + LLM.last_error[:160] if problem == "failing" else "")
@@ -278,34 +299,71 @@ def model_problem():
 
 class ModelCheck:
     """Warn once per meeting when the model cannot be reached (the user's Claude sign-in is missing, or their
-    service has no address or refused the key); transcription keeps running."""
+    service has no address or refused the key); transcription keeps running. The provider checks in the
+    background and answers with what it knew: its verdict is picked up when the check ends (LLM.checking()).
+    Used by the main loop (recheck) and the notes' thread (check, clear): one at a time (lock); nothing under the
+    lock waits for a model, a process or the keychain (model_problem() does not), and notify() runs after it."""
 
     RECHECK_SECS = 600
+    PROBLEM_RECHECK_SECS = 30      # while a problem shows: cleared soon after the user signs in again
 
     def __init__(self):
         self.warned_for = None
         self.checked_at = 0.0
         self.problem = None
+        self.pending = False       # the provider was still checking at the last look
+        self.unsure = False        # ... or had not heard from the keychain yet: looked at again every half minute
+        self.meeting = None
+        self.lock = threading.Lock()
 
     def check(self, meeting):
-        if self.warned_for == meeting and time.time() - self.checked_at < self.RECHECK_SECS:
-            return
-        self.checked_at = time.time()
-        problem = self.problem = model_problem()
-        if problem:
-            log(f"model: {problem}")
-            if self.warned_for != meeting:
-                notify(LANG.t("n_notes_paused"), LANG.t("n_notes_paused_body", problem=problem), sound="Basso")
-            self.warned_for = meeting
+        with self.lock:                   # once per meeting is the notification; what shows is always looked at
+            if self.problem and self.warned_for == meeting and time.time() - self.checked_at < self.RECHECK_SECS:
+                return
+            if meeting != self.meeting:
+                LLM.retry_now()           # a new meeting: a refusal is tried again at the first pace
+            tell = self._look(meeting)
+        self._tell(tell)
 
     def recheck(self):
-        """While a problem is reported, look again every few minutes so status.json clears once the user
-        signed in, without waiting for the next meeting."""
-        if self.problem and time.time() - self.checked_at >= self.RECHECK_SECS:
-            self.checked_at = time.time()
-            self.problem = model_problem()
-            if not self.problem:
+        """While a problem is reported, look again every half minute (cheap: every check of the provider runs in
+        the background) so status.json clears soon after the user signed in, without waiting for the next
+        meeting; and when a background check ends, take its verdict (a token refused at startup shows before a
+        meeting's notes fail)."""
+        with self.lock:
+            ended = self.pending and not LLM.checking()
+            again = self.problem or self.unsure
+            if not (ended or (again and time.time() - self.checked_at >= self.PROBLEM_RECHECK_SECS)):
+                return
+            tell = self._look(self.meeting)
+        self._tell(tell)
+
+    def clear(self):
+        """A call to the model worked: nothing to report."""
+        with self.lock:
+            self.problem = None
+
+    def _look(self, meeting):
+        """Under the lock: the problem now; the one to notify of (once per meeting), else None."""
+        had = self.problem
+        self.checked_at, self.meeting = time.time(), meeting
+        problem = self.problem = model_problem()
+        self.pending, self.unsure = LLM.checking(), LLM.unsure()
+        if not problem:
+            if had:
                 log("model: ok again")
+            return None
+        if problem != had or self.warned_for != meeting:
+            log(f"model: {problem}")
+        tell = problem if self.warned_for != meeting else None
+        self.warned_for = meeting
+        return tell
+
+    @staticmethod
+    def _tell(problem):
+        if problem:
+            notify(LANG.t("n_notes_paused"), LANG.t("n_notes_paused_body", problem=problem), sound="Basso",
+                   category="problem")
 
 
 MODEL_CHECK = ModelCheck()
@@ -332,13 +390,141 @@ def open_viewer():
 _last_notify = [0.0]
 
 
-def notify(title, text, sound="Glass", kind=None):
-    """kind=None is a system message (always shown); otherwise [notify] types / min_gap_secs apply."""
+class _Clock:
+    """autopilot's `time` as it is when asked (the tests replace it with a fake clock after import)."""
+
+    @staticmethod
+    def time():
+        return time.time()
+
+
+# Do not disturb (lib/dnd.py): sharing / presenting from the screen capture's sharing.json, room from the mode. A call
+# whose audio was lost for good is in room mode for now (CallAudioWatch.fall_back): still a call, not a room meeting,
+# and its "call audio lost" notice must be seen; unless the user chose the room (in the menu) since. A new recording's
+# notices wait for its first look at the screen while a capture runs or is coming for it (capture_state: it starts with
+# the live transcript's session, ScreenCap.ensure; none with [screen] enabled = false or [asr] live = false).
+DND = dnd.DoNotDisturb(CFG, STATE / "dnd-on", capture_dir=lambda: SCREEN_CAP.out_dir,
+                       mode=lambda: "call" if CALL_AUDIO.room_fallback and not MODE.by_user else MODE.now,
+                       clock=_Clock, queue_file=STATE / "dnd-queue.json", capture=lambda: CAPTURE_STATE[0],
+                       busy=lambda: tail_busy())
+DND_LOGGED = [""]      # the last reason logged: a line when it changes, not every pass
+CAPTURE_STATE = ["none"]   # capture_state(), worked out once per pass and when a recording begins
+LAST_COPILOT = [None]      # the Copilot of the meeting (its periodic analysis may still be in flight after it ends)
+
+
+def tail_busy():
+    """A meeting that ended may still notify: its transcript draining, its periodic analysis or an instant answer
+    still being written. The room's do not disturb lasts until those end (and ROOM_GRACE_SECS after)."""
+    copilot, explainer = LAST_COPILOT[0], FEED.explainer
+    return LIVE_ASR.running() or bool(copilot and copilot.busy) or bool(explainer and explainer.busy())
+
+
+def capture_state():
+    """Is a screen capture running ("running"), on its way ("coming") or not to be had ("none") for the recording that
+    just began: [screen] enabled and [asr] live, its live session (once Minutes made its stems, STEMS_GRACE_SECS at
+    most), and its launchd job running. Asks launchd, so it is not called under the DND lock."""
+    started = DND.started_at
+    if started is None or not (SCREEN.get("enabled", True) and LIVE_ASR_ENABLED):
+        return "none"
+    session = LIVE_ASR.session
+    if not session:
+        return "coming" if time.time() - started < STEMS_GRACE_SECS else "none"
+    if SCREEN_CAP.session != session:
+        return "coming"                       # the main loop starts it with the session (ScreenCap.ensure)
+    return "running" if SCREEN_CAP.running() else "none"     # its job exited (no permission...)
+
+
+def refresh_capture():
+    CAPTURE_STATE[0] = capture_state()
+
+
+def dnd_changed():
+    """Log do not disturb going on or off (called every pass and before each notice); the reason now."""
+    why, detail = DND.state()
+    if why != DND_LOGGED[0]:
+        log("do not disturb: " + (f"on ({why}{', ' + detail if detail else ''})" if why else "off"))
+        DND_LOGGED[0] = why
+    return why
+
+
+def notify(title, text, sound="Glass", kind=None, category=None, detail=None):
+    """kind=None is a system message of `category` ("recording", "problem" or "done", lib/dnd.py); otherwise
+    [notify] types / min_gap_secs apply. While do not disturb is on, a notice whose kind or category is not one of
+    its exceptions is not shown and plays no sound (the live notes have it all the same): a problem stays in
+    status.json `problems` for a while instead, and "notes ready" waits for do not disturb to end. Right after a
+    recording of ours starts, notices wait (a few seconds) for its screen capture's first look at the screen."""
     if kind is not None:
         if kind not in NOTIFY_TYPES:
             return
         if time.time() - _last_notify[0] < NOTIFY_MIN_GAP:
             return
+    item = {"title": title, "text": text, "sound": sound, "kind": kind, "category": category, "at": time.time()}
+    if detail is not None:
+        item["detail"] = detail               # {"name", "problem"} of a "no summary": several, one line (flush_notices)
+    dnd_changed()
+    if DND.waiting():
+        log(f"notification held until the screen is read (do not disturb): {title[:60]}")
+        DND.enqueue(item)
+        return
+    if may_show(item):
+        deliver(item)
+
+
+def may_show(item):
+    """False (and kept where it belongs) when do not disturb holds this notice back now."""
+    category = item["kind"] or item["category"]
+    if not DND.blocks(category):
+        return True
+    if not item.get("logged"):
+        log(f"notification not shown (do not disturb, {category}): {item['title'][:60]}")
+        item["logged"] = True
+    if item["category"] == "problem":
+        DND.hold(f"{item['title']}{LANG.t('colon')}{item['text'][:200]}")
+    elif item["category"] == "done":
+        DND.enqueue(item)                 # shown once do not disturb ends, however long that takes
+    return False
+
+
+def flush_notices():
+    """Every pass: the notices that waited (for the first look at the screen, or for do not disturb to end) are
+    shown now, or kept or dropped as do not disturb says. Several "notes ready" that waited: one notice; one per
+    title and sound, so that "recorded without a summary" is not hidden in (or behind) "ready"."""
+    refresh_capture()
+    SCREEN_CAP.check_watch()
+    done = {}
+    for item in DND.take_ready():
+        if item["kind"] is not None and time.time() - _last_notify[0] < NOTIFY_MIN_GAP:
+            log(f"notification dropped ([notify] min_gap_secs): {item['title'][:60]}")   # several waited together
+            continue
+        if may_show(item):
+            if item["category"] == "done":
+                detail = item.get("detail") if isinstance(item.get("detail"), dict) else {}
+                done.setdefault((item["title"], item["sound"], detail.get("problem")), []).append(item)
+            else:
+                deliver(item)
+    for (_, _, problem), same in done.items():
+        if problem is None or len(same) == 1:
+            text = ", ".join(i["text"] for i in same)
+        else:   # the files' names, then the problem once: the notice's cut must not hide meetings
+            names = ", ".join(str(i["detail"].get("name") or "?") for i in same)
+            text = LANG.t("n_minutes_no_summary_body", name=names, problem=problem)
+        deliver({**same[0], "text": text})
+    DND.settled()
+
+
+def recording_began():
+    """A recording of ours just started: its live transcript and screen capture start now (rather than later in the
+    pass) when Minutes has made its stems already; its first notices wait for the capture's first look at the screen
+    while one runs or is still coming."""
+    safely("live transcriber", LIVE_ASR.ensure)
+    safely("screen capture", SCREEN_CAP.ensure, LIVE_ASR.session)
+    DND.recording_started()
+    refresh_capture()
+
+
+def deliver(item):
+    title, text, sound, kind = item["title"], item["text"], item["sound"], item["kind"]
+    if kind is not None:
         _last_notify[0] = time.time()
         sound = NOTIFY_SOUNDS.get(kind, sound)
     current = LIVE_DIR / "current.md"
@@ -359,7 +545,8 @@ def mic_users():
         return None
     for line in r.stdout.splitlines():
         _, _, name = line.partition("\t")
-        if name.startswith(IGNORE_PREFIXES) or any(s in name for s in IGNORE_SUBSTRINGS):
+        low = name.lower()
+        if low.startswith(IGNORE_PREFIXES) or any(s in low for s in IGNORE_SUBSTRINGS):
             continue
         users.append(name)
     return users
@@ -434,11 +621,68 @@ def browser_call(browsers_only=False, owners=False):
 
 
 def status():
+    """Minutes' status; {} when unknown (the call failed or timed out), which is not "not recording". With
+    "_asked_at" and "_read_at": when the call began and returned (its `duration_secs` was counted in between)."""
+    asked = time.time()
     r = run([MINUTES, "status"], timeout=10)
+    if not r or r.returncode != 0:
+        return {}
     try:
-        return json.loads(r.stdout) if r else {}
+        st = json.loads(r.stdout)
     except json.JSONDecodeError:
         return {}
+    if not isinstance(st, dict):
+        return {}
+    st["_asked_at"], st["_read_at"] = asked, time.time()
+    return st
+
+
+def minutes_start(st, now):
+    """(When Minutes' recording in progress began by its own count, how far off that may be), or (None, 0): its
+    `duration_secs` from when the status call returned. It was counted during the call, which a slow Minutes makes
+    seconds long: that much off, at most."""
+    duration = st.get("duration_secs")
+    if not st.get("recording") or isinstance(duration, bool) or not isinstance(duration, (int, float)) or duration < 0:
+        return None, 0.0
+    read_at = st.get("_read_at", now)
+    return read_at - duration, max(0.0, read_at - st.get("_asked_at", read_at))
+
+
+def recording_match(known, start, pid, slack=0.0, gap=False):
+    """Whether Minutes' recording now (its start by minutes_start(), off by up to `slack`, its recorder's pid) is the
+    one `known` ({"start", "slack", "pid", "longest"} seen of it before): True, False (another one), or None (can't
+    tell). `gap`: Minutes said "not recording" in between (or it ended for us and may be back).
+
+    The same start (within START_MATCH_SECS, the looks' jitter, plus both readings' slack) is the same recording,
+    whatever the pid: Minutes may start its recorder process again mid-recording. Another start is another
+    recording only on evidence: a new pid too, or a gap without a pid that says it is the same. Otherwise it is
+    the same recording, its start counted anew (a device change, the Mac asleep; the gaps this is asked about are
+    short: a flap, or TAKE_BACK_SECS): a recording we started never slips out of its auto stop on a guess. After a
+    gap with no pid to tell, a start later than known is still the same while the known one is young (its duration
+    never reached EARLY_SECS): Minutes may count from the first frame it wrote (2026-11-25: ~0.2 s after ~12 s of a
+    recording whose call track was blocked), and then by no more than EARLY_SECS. The same recorder after a gap is
+    the same recording (each `minutes record` is a process of its own, whose pid Minutes' recording.pid holds), its
+    start counted anew, as long as that start is not after the recording was last seen going (start + longest):
+    one that began later is another, whatever pid it has (a pid used again). Without a start (a Minutes without
+    `duration_secs`) the pid decides after a gap; without a gap a new pid alone tells nothing."""
+    known_pid = known.get("pid")
+    new_pid = known_pid is not None and pid is not None and pid != known_pid
+    if known.get("start") is not None and start is not None:
+        jitter = START_MATCH_SECS + slack + known.get("slack", 0.0)
+        later = start - known["start"]
+        if abs(later) <= jitter:
+            return True
+        if new_pid:
+            return False
+        if not gap:
+            return True               # no gap: counted anew
+        if pid is not None and pid == known_pid:
+            return later <= known.get("longest", 0) + jitter    # the same recorder: began while it was seen going
+        young = known.get("longest", 0) < EARLY_SECS
+        return bool(pid is None and young and 0 < later <= EARLY_SECS + jitter)
+    if known_pid is not None and pid is not None:
+        return pid == known_pid if gap else (True if pid == known_pid else None)
+    return None
 
 
 def app_label(names):
@@ -545,8 +789,12 @@ class LiveASR:
         self.session = None
         self.path = None
         self.failed_notified = False
+        self.lock = threading.Lock()   # failed_notified: told on the copilot's thread (healthy), StemKick on the main
+        self.revive = False            # start the transcriber of this recording again (StemKick: it gave up waiting)
         self.waiting_since = None      # when we first looked for the stems of this recording
         self.carry_from = None         # transcript of the recording this one continues (restarted mid-call)
+        self.refused = None            # a finished meeting's session, whose stem files may still be there (G-04)
+        self.switch = None             # {"from", "at", "carried"}: its last move to other files, until the meeting ends
 
     @staticmethod
     def current_session():
@@ -564,21 +812,31 @@ class LiveASR:
         session = self.current_session()
         if session is None:
             return
-        if session == self.session:
+        if session == self.refused:
+            # The meeting of these files was finished for another recording, whose own Minutes has not made yet.
+            self.waiting_since = self.waiting_since or time.time()
+            return
+        if session == self.session and not (self.revive and self.proc and self.proc.poll() == 3):
             if MODE.session != session and not MODE.started_here:
                 MODE.attach(session, self.path)      # taken for a new recording, then found to be this one again
             return          # already running, ran, or failed for this recording; don't restart in a loop
+        if session == self.session:
+            log(f"live transcriber for {session} started again: its live files have audio now")
         self.waiting_since = None
+        self.refused = None                # another session: the finished meeting's files are gone
         if self.proc and self.proc.poll() is None:
             # Still draining the previous recording while a new one started: it would read the new
             # stems from its old offsets. Stop it; its last seconds are lost, the new meeting is not.
             log(f"live transcriber for {self.session} still running; stopping it for {session}")
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        self.session, self.failed_notified = session, False
+            self.halt()
+        if session != self.session:
+            # When, from which session, and whether to the same meeting's next part (restarted after lost call audio).
+            # Not for a revive of the same session's transcriber: that is no switch to other files.
+            self.switch = {"from": self.session, "at": time.time(), "carried": bool(self.carry_from)}
+        with self.lock:
+            # No process until the new one starts: healthy() (the copilot's thread) must not read the old one's
+            # exit meanwhile and set the flag again for the new one.
+            self.proc, self.session, self.failed_notified, self.revive = None, session, False, False
         LIVE_TRANSCRIPTS.mkdir(parents=True, exist_ok=True)
         self.path = LIVE_TRANSCRIPTS / f"{session}.jsonl"
         forget_rows(self.path)
@@ -599,6 +857,15 @@ class LiveASR:
                                           str(CURRENT_WAV), str(self.path)], stdout=logf, stderr=logf)
         log(f"live transcriber started for {session} (pid {self.proc.pid})")
 
+    def halt(self):
+        """Stop the transcriber now, if it runs: a new recording took the place of its own."""
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
     def stems_pending(self):
         """True until ensure() has looked for the stem files and found none for STEMS_GRACE_SECS: Minutes may
         still be creating them. After that the recording has no stems (mic-only, no call mode) and the notes
@@ -618,26 +885,33 @@ class LiveASR:
 
     def running(self):
         """The transcript is still being written: by our process, or by the one ours deferred to."""
-        if self.proc is None:
+        proc = self.proc
+        if proc is None:
             return False
-        code = self.proc.poll()
+        code = proc.poll()
         return code is None or (code == 4 and self._pidfile_alive())
 
     def healthy(self):
         """False if the transcriber died with an error during this recording."""
-        if self.proc is None:
+        proc = self.proc                      # ensure() (the main loop) may replace it meanwhile
+        if proc is None:
             return False
-        code = self.proc.poll()
+        code = proc.poll()
         if code == 4 and self._pidfile_alive():
             return True
         if code not in (None, 0):
-            if not self.failed_notified:
-                self.failed_notified = True
+            with self.lock:                   # StemKick (main loop) may be telling of the empty live files now
+                if proc is not self.proc or (code == 3 and self.revive):
+                    return False              # replaced, or being started again (it gave up on empty live files)
+                first, self.failed_notified = not self.failed_notified, True
+                told = code == 3 and STEM_KICK.warned     # no audio reaches it: said already (hence the idle exit)
+            if first:
                 log(f"live transcriber exited with {code}; falling back to Minutes transcript")
+            if first and not told:
                 # 5: the speech model is not installed (the transcriber does not download during a meeting).
                 body = (LANG.t("n_asr_missing").format(model=config.asr_model_missing(CFG) or "?") if code == 5
                         else LANG.t("n_live_asr_stopped_body"))
-                notify(LANG.t("n_live_asr_stopped"), body, sound="Basso")
+                notify(LANG.t("n_live_asr_stopped"), body, sound="Basso", category="problem")
             return False
         return True
 
@@ -920,27 +1194,71 @@ def spelled_name(path, name, box):
 
 
 class ScreenCap:
-    """Runs bin/screen-capture under launchd (its own Screen Recording grant) during a recording."""
+    """Runs bin/screen-capture under launchd (its own Screen Recording grant) during a recording. A recording that
+    ends while the screen is shared leaves a watch of the screen alone running (`--sharing-watch`, its sharing.json in
+    the same folder), so do not disturb lasts until the share is seen to end, WATCH_MAX_SECS at most. The watch is
+    noted in WATCH_STATE: an engine restarted meanwhile (new settings) takes it up again (resume_watch)."""
 
     LABEL = "com.meeting-copilot.screen"
+    WATCH_LABEL = "com.meeting-copilot.screen-watch"
+    WATCH_STATE = STATE / "sharing-watch.json"     # {"out_dir", "since"}: a watch running, for the next engine too
+    WATCH_MAX_SECS = 7200
 
     def __init__(self):
         self.session = None
         self.video_proc = None
         self.out_dir = None
         self.warned = False
+        self.watch_since = None               # the watch after a recording runs since then
+        self.paused = False          # stopped for a gap in its recording (G-04): ensure() goes on into the session
+
+    def pause(self):
+        """The recording stopped in Minutes, maybe for good (maybe for privacy): no capture meanwhile, not even the
+        watch of a shared screen (do not disturb then goes by the last look, STICKY_SECS)."""
+        if self.session and not self.paused:
+            self.stop(watch=False)
+            self.paused = True
+            log(f"screen capture paused for {self.session}")
 
     def running(self):
         """Running, or being started: launchd shows a job it just loaded as "xpcproxy" for a moment."""
         r = run([LAUNCHCTL, "print", f"gui/{os.getuid()}/{self.LABEL}"], timeout=5)
         return bool(r and r.returncode == 0 and ("state = running" in r.stdout or "state = xpcproxy" in r.stdout))
 
-    def ensure(self, session):
-        if not SCREEN.get("enabled", True) or not session or session == self.session:
+    @staticmethod
+    def sharing_title_args():
+        """Window titles that mean "the screen is shared", besides the helper's own (do not disturb, lib/dnd.py)."""
+        titles = CFG.get("notify", {}).get("sharing_titles", []) or []
+        if isinstance(titles, str):
+            titles = [titles]                 # one title written without the brackets
+        elif not isinstance(titles, list):
+            log(f"[notify] sharing_titles is not a list of titles: {titles!r} (ignored)")
+            titles = []
+        args = []
+        for pattern in titles:
+            if isinstance(pattern, str) and pattern.strip():
+                args += ["--sharing-title", pattern.strip()]
+        return args
+
+    def ensure(self, session, notes=None):
+        """Capture for the recording of `session`. `notes`: the live notes of the meeting, for the video of the
+        session that ends here (as meeting_over() makes it)."""
+        if not SCREEN.get("enabled", True) or not session or (session == self.session and not self.paused):
             return
-        self.stop()
-        self.session = session
-        self.warned = False                   # judged per recording: permission may have been granted since
+        resumed = session == self.session
+        ended = self.session if self.session and not resumed else None
+        self.stop(watch=False)
+        self.stop_watch(always=True)          # the capture itself watches the screen again
+        if ended:
+            # The last session's frames (a recording that ended, or files Minutes made anew): its video, as the
+            # meeting's end makes it, not frames left without one.
+            self.make_video(notes)
+            log(f"screen capture of {ended} over{' (paused)' if self.paused else ''}: its video")
+        self.session, self.paused = session, False
+        if resumed:
+            log(f"screen capture resumed for {session}")
+        else:
+            self.warned = False               # judged per recording: permission may have been granted since
         self.out_dir = STATE / "screens" / session
         self.out_dir.mkdir(parents=True, exist_ok=True)
         (self.out_dir / "STOP").unlink(missing_ok=True)
@@ -951,35 +1269,41 @@ class ScreenCap:
             args += ["--app", target[4:]]
         else:
             args += ["--displays", "main" if target in ("main", "display") else "all"]
+        args += self.sharing_title_args()
         import plistlib
         plist = STATE / f"{self.LABEL}.plist"
         with open(plist, "wb") as plist_file:
             plistlib.dump({"Label": self.LABEL, "ProgramArguments": args, "RunAtLoad": True, "KeepAlive": False,
                        "StandardOutPath": str(self.out_dir / "capture.out"),
                        "StandardErrorPath": str(self.out_dir / "capture.err")}, plist_file)
-        # bootout returns before launchd has let go of the old job; bootstrapping the new one meanwhile fails
-        # (a recording restarted within a call lost its screen capture this way).
-        run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{self.LABEL}"], timeout=10)
+        ok, attempt = self._load(self.LABEL, plist)
+        log(f"screen capture started for {session}: {'ok' if ok else 'failed'}"
+            + (f" (attempt {attempt + 1})" if ok and attempt else ""))
+
+    def _load(self, label, plist):
+        """The launchd job `label` again, from `plist`: (loaded, the attempt that did it). bootout returns before
+        launchd has let go of the old job; bootstrapping the new one meanwhile fails (a recording restarted within a
+        call lost its screen capture this way): wait for it to go, and try again."""
+        run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{label}"], timeout=10)
         ok = False
         for attempt in range(4):
             gone = False
             for _ in range(20):
-                if not self.loaded():
+                if not self.loaded(label):
                     gone = True
                     break
                 time.sleep(0.5)
             r = run([LAUNCHCTL, "bootstrap", f"gui/{os.getuid()}", str(plist)], timeout=10)
             # launchd can answer "5: Input/output error" although it loaded the job (app/tools/launchd-start.sh):
             # loaded counts, when the old job had gone first.
-            ok = bool(r and r.returncode == 0) or (gone and self.loaded())
+            ok = bool(r and r.returncode == 0) or (gone and self.loaded(label))
             if ok:
                 break
             time.sleep(1)
-        log(f"screen capture started for {session}: {'ok' if ok else 'failed'}"
-            + (f" (attempt {attempt + 1})" if ok and attempt else ""))
+        return ok, attempt
 
-    def loaded(self):
-        r = run([LAUNCHCTL, "print", f"gui/{os.getuid()}/{self.LABEL}"], timeout=5)
+    def loaded(self, label=None):
+        r = run([LAUNCHCTL, "print", f"gui/{os.getuid()}/{label or self.LABEL}"], timeout=5)
         return bool(r and r.returncode == 0)
 
     def check_permission(self):
@@ -991,7 +1315,7 @@ class ScreenCap:
             self.warned = True
             log("screen capture: no Screen Recording permission; using Minutes screenshots")
             notify(LANG.t("n_screen_denied"), LANG.t("n_screen_denied_body"),
-                   sound="Basso")
+                   sound="Basso", category="problem")
 
     def make_video(self, notes):
         """Review video of the captured frames, in the background; linked from the live notes."""
@@ -1008,31 +1332,166 @@ class ScreenCap:
     def video_running(self):
         return self.video_proc is not None and self.video_proc.poll() is None
 
-    def stop(self):
+    def stop(self, watch=True):
+        """The capture stops. With `watch` (a recording ended), a screen shared now goes on being watched."""
         if self.out_dir:
             (self.out_dir / "STOP").touch()
         run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{self.LABEL}"], timeout=10)
+        if watch and self.out_dir and DND.reason() in ("sharing", "presenting"):
+            self.watch_sharing()
+
+    def watch_sharing(self, since=None):
+        """The screen alone, every few seconds, after the recording: is it still shared (sharing.json)? `since`: the
+        watch began then (started again with other settings): WATCH_MAX_SECS count from there."""
+        stop = self.out_dir / "STOP-WATCH"
+        stop.unlink(missing_ok=True)
+        first = since is None                 # else taken up again by a new engine, with new sharing titles
+        since = time.time() if first else since
+        titles = self.sharing_title_args()
+        args = [SCREEN_CAPTURE, "--sharing-watch", str(self.out_dir), "--every", "3", "--stop-file", str(stop),
+                "--max-secs", str(max(1, int(self.WATCH_MAX_SECS - (time.time() - since))))] + titles
+        import plistlib
+        plist = STATE / f"{self.WATCH_LABEL}.plist"
+        with open(plist, "wb") as plist_file:
+            plistlib.dump({"Label": self.WATCH_LABEL, "ProgramArguments": args, "RunAtLoad": True,
+                           "KeepAlive": False, "StandardErrorPath": str(self.out_dir / "watch.err")}, plist_file)
+        ok, attempt = self._load(self.WATCH_LABEL, plist)      # a watch of an earlier meeting may be letting go
+        self.watch_since = since
+        speakers.atomic_write(self.WATCH_STATE, json.dumps({"out_dir": str(self.out_dir), "since": since,
+                                                            "titles": titles}))
+        log(("screen shared as the recording ended: watching it" if first
+             else "watching the shared screen again, with the new sharing titles")
+            + f" ({'ok' if ok else 'failed'}" + (f", attempt {attempt + 1}" if ok and attempt else "") + ")")
+
+    def check_watch(self):
+        """Every pass: the watch ends once the share is seen to end (or after WATCH_MAX_SECS)."""
+        if self.watch_since is None:
+            return
+        if DND.reason() not in ("sharing", "presenting") or time.time() - self.watch_since > self.WATCH_MAX_SECS:
+            log("screen no longer shared: watch stopped")
+            self.stop_watch()
+
+    def stop_watch(self, always=False):
+        if self.watch_since is None and not always:
+            return
+        if self.out_dir:
+            (self.out_dir / "STOP-WATCH").touch()
+        run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{self.WATCH_LABEL}"], timeout=10)
+        self.watch_since = None
+        self.WATCH_STATE.unlink(missing_ok=True)
+
+    def resume_watch(self):
+        """At startup: the watch of a shared screen an engine before this one left running (it restarted for new
+        settings) is taken up again, so do not disturb goes on following the share; one that is over is cleaned up."""
+        try:
+            data = json.loads(self.WATCH_STATE.read_text())
+        except (OSError, ValueError):
+            return
+        data = data if isinstance(data, dict) else {}
+        out_dir, since = data.get("out_dir"), data.get("since")
+        folder = Path(out_dir) if isinstance(out_dir, str) and out_dir else None
+        # Only while the settings still want it: screen capture on, and do not disturb following shared screens.
+        wanted = SCREEN.get("enabled", True) and DND.mode == "auto" and DND.auto_when & {"sharing", "presenting"}
+        if (wanted and folder and folder.is_dir() and isinstance(since, (int, float)) and not isinstance(since, bool)
+                and time.time() - since <= self.WATCH_MAX_SECS and self.loaded(self.WATCH_LABEL)):
+            self.out_dir = folder
+            if data.get("titles", self.sharing_title_args()) != self.sharing_title_args():   # none kept: unchanged
+                self.watch_sharing(since=float(since))           # the job again, with the titles it looks for now
+            else:
+                self.watch_since = float(since)
+                log(f"watching the shared screen again (since {int(time.time() - since)} s, {folder.name})")
+            return
+        if folder and folder.is_dir():
+            (folder / "STOP-WATCH").touch()
+        run([LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{self.WATCH_LABEL}"], timeout=10)
+        self.WATCH_STATE.unlink(missing_ok=True)
 
 
 SCREEN_CAP = ScreenCap()
 SCREEN_NAMER = ScreenNamer()
 
 
+class _Names(dict):
+    """Meeting file names with when the file was created (MeetingRecord's lists on disk): the newest are kept."""
+
+    def __init__(self, saved=None):
+        super().__init__()
+        if isinstance(saved, dict):
+            self.update({str(k): float(v) for k, v in saved.items()
+                         if isinstance(v, (int, float)) and not isinstance(v, bool)})
+        elif isinstance(saved, list):            # an older engine's list of names
+            for name in saved:
+                if isinstance(name, str):
+                    self.add(name)
+
+    def add(self, name, born=None):
+        if born is None:
+            born = time.time()
+            for folder in (MEETINGS_DIR, MEETINGS_DIR / ".parts"):
+                try:
+                    born = MeetingRecord._born(folder / name)
+                    break
+                except OSError:
+                    continue
+        self[name] = float(born)
+
+    def discard(self, name):
+        self.pop(name, None)
+
+    def keep(self, n):
+        """Keeps the `n` created last; when the newest dropped was created, or None."""
+        if len(self) <= n:
+            return None
+        ordered = sorted(self.items(), key=lambda kv: kv[1])
+        dropped = ordered[:len(self) - n]
+        for name, _ in dropped:
+            del self[name]
+        return dropped[-1][1]
+
+
 class MeetingRecord:
     """Minutes' meeting files get our transcript (lib/minutes_record.py): once Minutes has written one for a recording
     we transcribed, its transcript is replaced by ours and `minutes resummarize` writes the summary from it. Only
-    files written since this started doing it are touched, one at a time."""
+    files written since this started doing it are touched, one at a time.
+    Every new meeting file, whoever started its recording, ends in one "notes ready" notice: once its summary is
+    rewritten, or at once when there is nothing of ours to put in it. Minutes' own "processing complete" notice is off
+    (tools/setup_minutes.py): this one keeps to do not disturb. Only files created since announcing began
+    (announce_since: the first run of an engine that announces) are announced.
+    A file whose summary is being rewritten is `pending`: when the engine stopped before that ended, it is rewritten
+    again after the restart, then announced. A rewrite that fails is tried again RETRY_SECS later (once the model can
+    be reached), TRIES times at most or for GIVE_UP_SECS; then the notice says the summary could not be written.
+    `done` keeps the names of the KEEP files created last, with when they were created; a file no newer than the
+    newest one dropped (pruned_before: by its creation and its meeting's start, never by its modification time, which
+    our rewrites change) is never looked at, or announced, again."""
 
-    PATH = STATE / "meeting-records.json"     # {"since": epoch, "done": [file names]}
+    # {"since", "announce_since", "pruned_before": epoch, "done", "announced", "pending": {file name: created},
+    #  "tries": {file name: {"n": failed rewrites, "first": when the first failed}}}
+    PATH = STATE / "meeting-records.json"
     SETTLE_SECS = 15                          # a meeting file this fresh may still be being written
+    KEEP = 5000
+    TRIES = 3
+    RETRY_SECS = 300
+    GIVE_UP_SECS = 7200
 
     def __init__(self):
         try:
             data = json.loads(self.PATH.read_text())
+            data = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             data = {}
         self.since = data.get("since") or time.time()
-        self.done = set(data.get("done", []))
+        self.announce_since = data.get("announce_since") or (self.since if not data else time.time())
+        self.pruned_before = data.get("pruned_before") or 0.0
+        self.done = _Names(data.get("done"))
+        self.announced = _Names(data.get("announced"))   # meeting files whose "notes ready" went out (once each)
+        self.pending = _Names(data.get("pending"))       # being resummarized: announced once that ends
+        tries = data.get("tries")
+        self.tries = {k: v for k, v in tries.items() if isinstance(v, dict)} if isinstance(tries, dict) else {}
+        for name in self.pending:                        # cut short by a restart: rewritten again, then announced
+            self.done.discard(name)
+        self._eligible = False                           # the file being looked at was created since announce_since
+        self._gave_up = set()                            # files whose open live transcript was used as it was (logged)
+        self.recording = False
         self.filled = set()                   # sets of parts whose call gaps were looked for (lib/call_gaps.py)
         self.look_again = {}                  # meeting file -> when a waiting one is looked at again
         self.proc = None
@@ -1045,11 +1504,91 @@ class MeetingRecord:
         # went on, their gaps to fill once it ends (no speech models beside a recording) and the record written again
         # if lines were added. Not kept across restarts: tools/fill_call_gaps.py fills one by hand.
         self.deferred = {}
-        if not data:
-            self._save()                      # older meeting files are never touched, across restarts too
+        if not data or "announce_since" not in data:
+            self._save()                      # older meeting files are never touched (or announced), across restarts
 
     def _save(self):
-        speakers.atomic_write(self.PATH, json.dumps({"since": self.since, "done": sorted(self.done)[-200:]}))
+        dropped = self.done.keep(self.KEEP)
+        if dropped is not None:
+            self.pruned_before = max(self.pruned_before, dropped)
+        self.announced.keep(self.KEEP)
+        speakers.atomic_write(self.PATH, json.dumps({
+            "since": self.since, "announce_since": self.announce_since, "pruned_before": self.pruned_before,
+            "done": self.done, "announced": self.announced, "pending": self.pending, "tries": self.tries}))
+
+    def announce(self, md, problem=None):
+        """The one "notes ready" of meeting file `md` (a refill that writes its record again says nothing new); with
+        `problem`, that the meeting was recorded but its summary could not be written. The list is saved (with the
+        rest of the file's changes) before the notice goes out: an engine stopped in between does not notify twice."""
+        self.pending.pop(md.name, None)
+        self.tries.pop(md.name, None)
+        new = md.name not in self.announced
+        self.announced.add(md.name)
+        self._save()
+        if not new:
+            return
+        if problem:
+            log(f"meeting done without a summary: {md.name} ({problem})")
+            notify(LANG.t("n_minutes_no_summary"), LANG.t("n_minutes_no_summary_body", name=md.name, problem=problem),
+                   sound="Basso", category="done", detail={"name": md.name, "problem": problem})
+        else:
+            log(f"meeting done: {md.name}")
+            notify(LANG.t("n_minutes_done"), md.name, category="done")
+
+    def eligible(self):
+        """The file being looked at was created since announcing began."""
+        return self._eligible
+
+    @staticmethod
+    def _born(md):
+        """When meeting file `md` was created (its modification time where the system does not say)."""
+        st = md.stat()
+        return getattr(st, "st_birthtime", st.st_mtime)
+
+    def _seen_long_ago(self, md):
+        """Older than the files dropped from `done`: looked at back then, so never again. By its creation and its
+        meeting's start (a rewrite that replaces the file makes it new), not by when it was last written."""
+        if not self.pruned_before:
+            return False
+        try:
+            start = minutes_record.meeting_start(md.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            start = None
+        born = self._born(md)
+        return min(born, start or born) <= self.pruned_before
+
+    def _summary_failed(self, md, code, now):
+        """`minutes resummarize` failed: tried again later, or given up on with a notice that says so."""
+        why = MODEL_CHECK.problem or f"minutes resummarize exit {code}"
+        tried = self.tries.setdefault(md.name, {"n": 0, "first": now})
+        tried["n"] = int(tried.get("n", 0)) + 1
+        if tried["n"] >= self.TRIES or now - float(tried.get("first", now)) >= self.GIVE_UP_SECS:
+            log(f"meeting record {md.name}: no summary after {tried['n']} tries ({why})")
+            if md.name in self.pending:
+                self.announce(md, problem=why)
+            else:
+                self.tries.pop(md.name, None)
+                self._save()
+            return
+        log(f"meeting record {md.name}: summary failed ({why}); trying again later")
+        self.done.discard(md.name)
+        self.look_again[md.name] = now + self.RETRY_SECS
+        self._save()
+
+    def _waits_for_the_model(self, name, now):
+        """A failed rewrite is tried again only once the model can be reached (or given up on after GIVE_UP_SECS)."""
+        tried = self.tries.get(name)
+        if not tried or not MODEL_CHECK.problem:
+            return False
+        if now - float(tried.get("first", now)) >= self.GIVE_UP_SECS:
+            md = MEETINGS_DIR / name
+            self.done.add(name)
+            if name in self.pending:
+                self.announce(md, problem=MODEL_CHECK.problem)
+            else:
+                self.tries.pop(name, None)
+                self._save()
+        return True
 
     def poll(self, processing, recording=False):
         self.recording = recording
@@ -1075,9 +1614,20 @@ class MeetingRecord:
                     self.done.discard(self.filling.name)          # lines were added: its record is written again
                     self._save()
             else:
-                log(f"meeting record {self.target.name}: summary rewritten (exit {self.proc.returncode})")
+                code = self.proc.returncode
+                log(f"meeting record {self.target.name}: summary rewritten (exit {code})")
+                if code != 0 and self.target.exists():
+                    self._summary_failed(self.target, code, time.time())
+                elif code != 0:                   # the file is gone (moved, deleted): nothing to announce
+                    self.pending.pop(self.target.name, None)
+                    self.tries.pop(self.target.name, None)
+                    self._save()
+                elif self.target.name in self.pending:
+                    self.announce(self.target)
+                else:
+                    self.tries.pop(self.target.name, None)
             self.proc = self.target = self.filling = self.sizes = None
-        if processing or not LIVE_TRANSCRIPTS.is_dir():
+        if processing:
             return
         now = time.time()
         if self.deferred and not recording and not LIVE_ASR.running():
@@ -1088,7 +1638,11 @@ class MeetingRecord:
             mtime = md.stat().st_mtime
             if md.name in self.done or mtime < self.since or now - mtime < self.SETTLE_SECS:
                 continue
-            if now < self.look_again.get(md.name, 0):
+            if now < self.look_again.get(md.name, 0) or self._waits_for_the_model(md.name, now):
+                continue
+            if self._seen_long_ago(md):
+                self.done.add(md.name)        # rewritten since (by us or Minutes): not a new meeting
+                self._save()
                 continue
             waiting = self._fill(md, now)
             if waiting == "later":
@@ -1098,15 +1652,18 @@ class MeetingRecord:
                 return                        # filling a part's gaps first
             self.done.add(md.name)
             self.look_again.pop(md.name, None)
-            self._save()
+            self._eligible = self._born(md) >= self.announce_since or md.name in self.pending
             done = self._rebuild(md)
-            if done is None:                  # a meeting recorded in parts, not all of them written yet
+            if done is None:                  # parts not all written, or our transcript still being written
                 self.done.discard(md.name)
-                self._save()
                 self.look_again[md.name] = now + self.SETTLE_SECS
                 continue
+            if not done and self.eligible():  # nothing of ours to put in it (started in Minutes, no live transcript)
+                self.announce(self.meeting_of(md))   # a later part's file: the meeting's record (saved, once per file)
+            else:
+                self._save()                  # once per file
             if done:
-                return
+                return                        # its summary is being rewritten: announced once that ends
 
     def _fill(self, md, now):
         """Before the record is written: the call's speech the meeting missed (its call stem silent while live,
@@ -1196,14 +1753,41 @@ class MeetingRecord:
 
     PART_WAIT_SECS = 1800                     # a later part's meeting file this long overdue is given up on
 
+    DRAIN_MAX_SECS = 1800                     # a live transcript still written this long after its meeting file
+
+    def _stalled(self):
+        """The live transcript has not grown for dnd.TAIL_MAX_SECS (a hung transcriber, or a pid used again)."""
+        try:
+            return time.time() - LIVE_ASR.path.stat().st_mtime >= dnd.TAIL_MAX_SECS
+        except (OSError, AttributeError):
+            return True
+
+    def _draining(self, md):
+        """Whether our transcript of meeting file `md`'s recording, still the live one, may still be written: its
+        transcriber draining the last seconds, slowly maybe. Not once it has stalled, nor DRAIN_MAX_SECS after Minutes
+        wrote the file (its notes ready would be held for good): then it is used as it is."""
+        if not LIVE_ASR.session:
+            return False
+        stalled, waited = self._stalled(), time.time() - self._born(md)
+        if not stalled and waited < self.DRAIN_MAX_SECS:
+            return True
+        if md.name not in self._gave_up:
+            self._gave_up.add(md.name)
+            why = "no longer written" if stalled else f"still written {int(waited)} s after its meeting file"
+            log(f"meeting record {md.name}: its live transcript is still open ({why}); using it as it is")
+        return False
+
     def _rebuild(self, md):
         """True when `md` (or the first meeting file of its meeting) got our transcript and is being resummarized;
-        None to look again later (a meeting recorded in parts, still going or not all its files written)."""
+        None to look again later (a meeting recorded in parts, still going or not all its files written; or our
+        transcript of it still being written: the transcriber draining its last seconds)."""
         text = md.read_text(encoding="utf-8", errors="replace")
         started = minutes_record.meeting_start(text)
         live = minutes_record.live_transcript(LIVE_TRANSCRIPTS, started) if started else None
-        if not live or live == LIVE_ASR.path:
+        if not live:
             return False
+        if live == LIVE_ASR.path and self._draining(md):
+            return None
         parts = minutes_record.parts(live)
         if len(parts) > 1:
             return self._rebuild_parts(md, parts)
@@ -1223,10 +1807,14 @@ class MeetingRecord:
     def _rebuild_parts(self, md, parts):
         """One meeting in several recordings (restarted after the call's audio was lost): the first part's meeting
         file gets the transcript of all of them, and the later parts' files move to .parts/ beside it."""
-        if LIVE_ASR.path in parts:
-            return None                                   # the meeting goes on
         files = [minutes_record.meeting_file(MEETINGS_DIR, minutes_record.epoch_of(p))
                  or minutes_record.meeting_file(MEETINGS_DIR / ".parts", minutes_record.epoch_of(p)) for p in parts]
+        if LIVE_ASR.path in parts:
+            own = files[parts.index(LIVE_ASR.path)]
+            if own is not None and self._draining(own):
+                return None                               # its last seconds are being written
+            if own is None and (self.recording or (LIVE_ASR.running() and not self._stalled())):
+                return None                               # the meeting goes on (its last part's file waited for below)
         missing = [p for p, f in zip(parts, files) if f is None]
         if missing and time.time() - max(p.stat().st_mtime for p in missing) < self.PART_WAIT_SECS:
             return None                                   # Minutes is still writing a part's file
@@ -1250,14 +1838,15 @@ class MeetingRecord:
                 shutil.move(str(f), str(dest))
                 self.done.add(f.name)
                 moved.append(f.name)
-        self.done.add(target.name)
-        self._save()
+        self.done.add(target.name)            # saved by poll() with the rest of this file
         log(f"meeting record {target.name}: transcript from {', '.join(p.name for p in parts)}"
             + (f"; {', '.join(moved)} moved to .parts/" if moved else ""))
         return self._resummarize(target)
 
     def _resummarize(self, md):
         self.target = md
+        if self.eligible() and md.name not in self.announced:
+            self.pending.add(md.name)         # announced when this ends, or after a restart if it never does
         self.proc = subprocess.Popen([str(MINUTES), "resummarize", str(md), "--apply"], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return True
@@ -1343,7 +1932,7 @@ class MinutesJobs:
         key = str(last.get("id") or last.get("created_at") or error)
         if key not in self.reported:
             log(f"minutes job {key} failed: {error}")
-            notify(LANG.t("n_minutes_job_failed"), self.problem, sound="Basso")
+            notify(LANG.t("n_minutes_job_failed"), self.problem, sound="Basso", category="problem")
             self.reported = (self.reported + [key])[-50:]
             speakers.atomic_write(self.PATH, json.dumps({"reported": self.reported}))
         return True
@@ -1384,6 +1973,7 @@ class RecordOutcomes:
     MIN_SECS = 60                             # shorter recordings are not followed (started by mistake)
     KEEP_SECS = 86400
     CHECK_SECS = 30
+    FRESH_SECS = 1                            # a scan this old is this pass's: not read again for a fresh look
 
     def __init__(self):
         try:
@@ -1392,10 +1982,22 @@ class RecordOutcomes:
         except (OSError, ValueError, AttributeError):
             self.waiting, self.missing = [], []
         self.checked_at = 0.0
+        self._scan = None                     # (when, [(start, meeting file)]): the last scan_meeting_files()
 
     def _save(self):
         speakers.atomic_write(self.PATH, json.dumps({"waiting": self.waiting, "missing": self.missing},
                                                     ensure_ascii=False))
+
+    def find(self, started, fresh=False):
+        """Minutes' meeting file of the recording that started at `started` (the closest start within MATCH_SECS),
+        or None. The files are read (all of them) at most every CHECK_SECS, for this and for main()'s meeting-done
+        notice alike; `fresh`: read now, unless they were a moment ago (FRESH_SECS: this pass)."""
+        now = time.time()
+        if (self._scan is None or now - self._scan[0] >= self.CHECK_SECS
+                or (fresh and now - self._scan[0] >= self.FRESH_SECS)):
+            self._scan = (now, scan_meeting_files())
+        near = [(abs(at - started), md) for at, md in self._scan[1] if abs(at - started) <= minutes_record.MATCH_SECS]
+        return min(near, key=lambda n: n[0])[1] if near else None
 
     def add(self, started, stopped, title):
         """A recording stopped. `started` is the meeting's first start (a restart after lost call audio continues
@@ -1404,13 +2006,20 @@ class RecordOutcomes:
             self.waiting.append({"started": started, "stopped": stopped, "title": title or "?"})
             self._save()
 
+    def withdraw(self, started, stopped):
+        """The recording added as stopped at `stopped` goes on after all (Minutes' status was off for a while)."""
+        kept = [m for m in self.waiting if (m["started"], m["stopped"]) != (started, stopped)]
+        if len(kept) != len(self.waiting):
+            self.waiting = kept
+            self._save()
+
     def poll(self, recording, processing):
         now = time.time()
         if now - self.checked_at < self.CHECK_SECS or not (self.waiting or self.missing):
             return
         self.checked_at = now
         before = (len(self.waiting), len(self.missing))
-        found = lambda m: minutes_record.meeting_file(MEETINGS_DIR, m["started"]) is not None
+        found = lambda m: self.find(m["started"], fresh=True) is not None    # not missing by a scan of a while ago
         self.waiting = [m for m in self.waiting if not found(m)]
         self.missing = [m for m in self.missing if not found(m) and now - m["stopped"] < self.KEEP_SECS]
         busy = recording or processing or MINUTES_JOBS.busy
@@ -1419,7 +2028,7 @@ class RecordOutcomes:
             self.missing.append(m)
             log(f"meeting {m['title']!r}: no meeting file {int(now - m['stopped'])} s after it stopped")
             if not (MINUTES_JOBS.problem and m["title"] in MINUTES_JOBS.problem):    # not told twice
-                notify(LANG.t("n_meeting_missing"), self.text(m), sound="Basso")
+                notify(LANG.t("n_meeting_missing"), self.text(m), sound="Basso", category="problem")
         if before != (len(self.waiting), len(self.missing)):
             self._save()
 
@@ -1428,6 +2037,21 @@ class RecordOutcomes:
 
     def problem(self):
         return self.text(self.missing[-1]) if self.missing else None
+
+
+def scan_meeting_files():
+    """[(start, path)] of Minutes' meeting files: each one's head is read (minutes_record.meeting_start)."""
+    out = []
+    for md in MEETINGS_DIR.glob("*.md"):
+        try:
+            with open(md, "rb") as f:
+                head = f.read(2000).decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        at = minutes_record.meeting_start(head)
+        if at is not None:
+            out.append((at, md))
+    return out
 
 
 RECORD_OUTCOMES = RecordOutcomes()
@@ -1456,10 +2080,145 @@ class CaptureWatch:
             if "capture reconnected:" in line:
                 devices = line.split("reconnected:", 1)[1].strip()
                 log(f"capture devices changed: {devices}")
-                notify(LANG.t("n_device_switched"), devices, sound="Basso")
+                notify(LANG.t("n_device_switched"), devices, sound="Basso", category="recording")
 
 
 CAPTURE_WATCH = CaptureWatch()
+
+
+class StemKick:
+    """Minutes writes a recording's live files (current.wav and its .voice/.system stems) only once its system-audio
+    source has delivered a frame, and the Core Audio tap delivers none while nothing plays on the Mac: an in-person
+    meeting (room mode) got no live transcript at all (issue #7). One frame unblocks them for good (they go on
+    growing after it), so while the live files of this recording are still empty (no more than a header) a few
+    seconds into it, a second of digital silence is played (inaudible). Judged on the voice stem the live
+    transcriber reads, or on current.wav for a recording with no stems (no system source: written at once, never
+    kicked); only on files made for this recording (an earlier recording's are not its audio). No file at all a
+    little later counts as empty too (the same wait). After a few tries, `stuck`: the user is told once that no
+    audio reaches the live transcript (`warned`, shown in the menu until it does).
+    The live transcriber gives up on stems that do not grow for two minutes (exit 3), and is not started again for
+    the same recording: when the files begin to flow soon after it did, it is started again (`LIVE_ASR.revive`), and
+    the warning is withdrawn once a transcriber runs again.
+    Known side effect: the play wakes the Mac's default output (Bluetooth headphones may switch to the Mac). So only
+    a room is kicked at once: nothing plays in a room, and its people are not on headphones with the Mac. A call app
+    plays the call (its audio flows by itself as soon as anyone speaks), and at a call's start the headphones are
+    still being taken: a call is kicked only after CALL_AFTER_SECS of empty files (alone in a quiet call, or a
+    capture that needs the frame after all)."""
+
+    AFTER_SECS = 4             # a room recording this old with empty live files is waiting for the system source
+    CALL_AFTER_SECS = 30       # the same in a call
+    NO_FILE_SECS = 6           # longer when Minutes has made no live file for this recording at all
+    EVERY_SECS = 8
+    TRIES = 4
+    HEADER = 44                # a WAV header with no audio after it
+    SLACK_SECS = 5             # a file made this long before the recording's start can still be its own
+    REVIVE_SECS = 120          # live_transcriber's MAX_IDLE_SECS: an idle exit seen this soon after the files began
+                               # to flow came from the wait for them
+
+    def __init__(self):
+        self.reset()
+        self.proc = None
+
+    def reset(self, started_at=None):
+        """A new recording (or none): its own tries and verdict, whichever of its files is judged."""
+        self.started_at, self.tries, self.next_try, self.stuck = started_at, 0, 0.0, False
+        self.flowing_since = None
+        self.sizes = {}            # the live files' sizes at the last look: growing ones are this recording's
+        self.warned = False        # told that no audio reaches the live transcript (LIVE_ASR has its own flag)
+        self.revived = False
+
+    def silence(self):
+        path = STATE / "silence.wav"
+        if not path.exists() or path.stat().st_size != self.HEADER + 2 * 16000:
+            import wave
+            tmp = path.with_suffix(".tmp")
+            with wave.open(str(tmp), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(b"\0" * 2 * 16000)
+            os.replace(tmp, path)             # whole or not there: a cut write is made again
+        return path
+
+    def _live_file(self, started_at):
+        """(the file the live transcript depends on, its size), or None before Minutes has made one for this
+        recording. A file seen growing between two looks at this recording is its own whatever its creation time:
+        a wrong start (an engine restarted mid-meeting, with no stems) must never make a recording with audio look
+        stuck. Its size at the first look is only where growth is counted from: a past recording's file, however
+        big or lately written, counts only if it goes on growing."""
+        for path in (CURRENT_WAV.with_suffix(".voice.wav"), CURRENT_WAV):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            before, self.sizes[path] = self.sizes.get(path), st.st_size
+            if (getattr(st, "st_birthtime", st.st_mtime) >= started_at - self.SLACK_SECS
+                    or (before is not None and st.st_size > max(before, self.HEADER))):
+                return path, st
+        return None
+
+    def check(self, now, started_at):
+        if not LIVE_ASR_ENABLED:
+            return                            # no live transcript wanted: nothing to unblock
+        if self.proc is not None and self.proc.poll() is not None:
+            if self.proc.returncode != 0:
+                log(f"silence not played (afplay exit {self.proc.returncode})")
+            self.proc = None
+        if not started_at:
+            return
+        if started_at != self.started_at:
+            self.reset(started_at)            # not when another file of the same recording is judged
+        found = self._live_file(started_at)
+        if found and found[1].st_size > self.HEADER:
+            self._flowing(now)
+            return
+        wait = self.AFTER_SECS if MODE.now == "room" else self.CALL_AFTER_SECS
+        if not found:
+            wait += self.NO_FILE_SECS         # Minutes may still be setting this recording up
+        if self.flowing_since is not None or now - started_at < wait or now < self.next_try:
+            return
+        if self.tries >= self.TRIES:
+            if not self.stuck:
+                self.stuck = True
+                log(f"live files {'still empty' if found else 'not made'} {int(now - started_at)} s into the "
+                    "recording")
+                with LIVE_ASR.lock:           # healthy() runs on the copilot's thread: one warning of the two
+                    tell, self.warned = not LIVE_ASR.failed_notified, True
+                if tell:
+                    notify(LANG.t("n_live_asr_stopped"), LANG.t("n_no_live_audio_body"), sound="Basso",
+                           category="problem")
+            return
+        self.tries += 1
+        self.next_try = now + self.EVERY_SECS
+        try:                                  # in the background: the main loop does not wait for the play
+            self.proc = subprocess.Popen([AFPLAY, str(self.silence())], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log(f"live files {'empty' if found else 'not made'} {int(now - started_at)} s into the recording: "
+                f"a second of silence played ({self.tries})")
+        except OSError as e:
+            log(f"could not play silence: {e!r}")
+
+    def _flowing(self, now):
+        """The live files have audio: start the transcriber again if it gave up on them while they were empty;
+        withdraw the warning once live transcription can go on."""
+        if self.flowing_since is None:
+            self.flowing_since, self.stuck = now, False
+            if self.tries:
+                log(f"live files flowing after {self.tries} second(s) of silence played")
+        if not self.tries:
+            return                            # never waited for: nothing of ours to undo
+        voice = CURRENT_WAV.with_suffix(".voice.wav").exists()
+        ours = voice and LIVE_ASR.session is not None and LIVE_ASR.session == LIVE_ASR.current_session()
+        if (ours and not self.revived and now - self.flowing_since < self.REVIVE_SECS
+                and LIVE_ASR.proc is not None and LIVE_ASR.proc.poll() == 3):
+            self.revived = LIVE_ASR.revive = True                 # LIVE_ASR.ensure starts it on the next pass
+            log("live transcriber gave up while the live files were empty: starting it again")
+        if self.warned and (not voice or (ours and LIVE_ASR.running() and not LIVE_ASR.revive)):
+            self.warned = False               # no stems: Minutes' own transcript feeds the notes, and has audio now
+            log("live transcript has audio again: warning withdrawn")
+
+
+STEM_KICK = StemKick()
 
 
 def sound_samples(samples, min_run):
@@ -1674,6 +2433,7 @@ class TranscriptFeed:
     def __init__(self):
         self.explainer = None
         self.window = None
+        self.subtitler = None
 
     def new_meeting(self):
         """Forget the previous meeting's questions and pending lines."""
@@ -1681,6 +2441,15 @@ class TranscriptFeed:
             self.explainer.reset()
         if self.window:
             self.window.reset()
+        if self.subtitler:
+            self.subtitler.reset()
+
+    def _subtitles(self, copilot):
+        if self.subtitler is None:
+            self.subtitler = realtime.Subtitler(llm=LLM, model=MODELS["check"], user=USER_NAME, lang=LANG, log=log,
+                                                where=lambda: copilot.notes, append=copilot.append,
+                                                stream_lock=copilot.stream_lock)
+        return self.subtitler
 
     def _window(self, copilot):
         if self.window is None:
@@ -1696,7 +2465,7 @@ class TranscriptFeed:
                 detail=EXPLAIN.get("detail", "medium"), known_terms=realtime.load_known_terms(KNOWN_TERMS_FILE),
                 web_verify=EXPLAIN.get("web_verify", True), max_per_minute=EXPLAIN.get("max_per_minute", 4),
                 write=copilot.write, notify=notify, log=log, remember=copilot.remember,
-                stream_lock=copilot.stream_lock, lang=LANG)
+                stream_lock=copilot.stream_lock, lang=LANG, bilingual=BILINGUAL["answers"])
         return self.explainer
 
     @staticmethod
@@ -1743,6 +2512,8 @@ class TranscriptFeed:
             if SHOW_TRANSCRIPT and not realtime.filler_only(text):   # still in the transcript and the record
                 copilot.pending_lines.append(f"{realtime.stamp(r['ts'])} {tag(r)}｜{text}\n")
                 self._flush(copilot)
+                if BILINGUAL["subtitles"]:      # under the line, a few seconds later, when said in another language
+                    self._subtitles(copilot).add(realtime.stamp(r["ts"]), tag(r), text, own=speaker == i18n.SELF)
             if not EXPLAIN.get("enabled", True):
                 continue
             if speaker == i18n.SELF:      # the user's own lines are never answered, but give the batch check context
@@ -1771,9 +2542,12 @@ FEED = TranscriptFeed()
 
 
 class Copilot:
+    two_languages = False                     # the last analysis asked for the notes in a second language too
+
     def __init__(self):
         self.lock = threading.Lock()
         self.busy = False
+        LAST_COPILOT[0] = self                # do not disturb waits for its analysis in flight (tail_busy)
         self.session = None
         self.source = None
         self.last_line = 0
@@ -1795,6 +2569,32 @@ class Copilot:
             return
         with self.write_lock, open(self.notes, "a") as f:
             f.write(text)
+
+    def append(self, path, text):
+        """Append to these notes, open or not: a subtitle goes into its own meeting's file, whichever is open now."""
+        with self.write_lock, open(path, "a") as f:
+            f.write(text)
+
+    def close(self):
+        """The meeting is over: no notes are open any more. Transcript lines still held back while an answer streamed
+        go into its notes after that answer (waiting ANSWER_TIMEOUT_SECS at most, in the background: the main loop
+        never waits)."""
+        with self.reset_lock:
+            notes, held = self.notes, list(self.pending_lines)
+            self.pending_lines.clear()
+            self.notes = self.session = None
+        if notes and held:
+            def flush():
+                took = self.stream_lock.acquire(timeout=realtime.ANSWER_TIMEOUT_SECS)
+                try:
+                    self.append(notes, "".join(held))
+                finally:
+                    if took:
+                        self.stream_lock.release()
+            writer = threading.Thread(target=flush, daemon=True)
+            writer.start()
+            return writer                  # the tests wait for it
+        return None
 
     def remember(self, entry):
         self.already.append(entry)
@@ -1988,18 +2788,22 @@ class Copilot:
             def fmt(fs):
                 return "\n".join(f"[{f.get('ts', '')[11:19]}] {f.get('text', '')}" for f in fs) or LANG.t("none")
 
+            # With the output format, before the transcript and the screen's text (which the model must not obey).
+            hint = realtime.notes_hint(LANG, BILINGUAL["second_language"], [f.get("text", "") for f in finals],
+                                       config.meeting_language(CFG)) if BILINGUAL["notes"] else ""
+            self.two_languages = bool(hint)       # second lines only when they were asked for
             prompt = PROMPT.format(name=USER_NAME, aliases=LANG.t("list_sep").join(USER_ALIASES),
                                    already="\n".join(f"- {a}" for a in self.already[-40:]) or LANG.t("none"),
                                    context=fmt(old), new=fmt(new),
                                    screen=screen or LANG.t("screen_unchanged"),
                                    image_note=LANG.t("image_note", n=len(images)) if images else "",
                                    known=LANG.t("list_sep").join(realtime.load_known_terms(KNOWN_TERMS_FILE))
-                                   or LANG.t("none"))
+                                   or LANG.t("none"), bilingual=hint)
             out = ask_model(prompt, images)
             if out is None:
                 MODEL_CHECK.check(title)
                 return
-            MODEL_CHECK.problem = None
+            MODEL_CHECK.clear()
             out = out.strip()
             out = out[out.find("{"): out.rfind("}") + 1]
             result = json.loads(out)
@@ -2018,13 +2822,18 @@ class Copilot:
         """Every item and explanation gets its own line in the notes and its own notification."""
         now = datetime.now().strftime("%H:%M")
         parts = []
-        if isinstance(result.get("summary"), str) and result["summary"]:
-            parts.append(LANG.t("summary", text=result["summary"]))
+
+        def second(d, key="second", indent="  "):        # the same in the second language ([bilingual] notes)
+            return realtime.second_line(d.get(key), indent) if BILINGUAL["notes"] and self.two_languages else ""
+        if isinstance(result.get("summary"), str) and result["summary"].strip():
+            # One line each (as the second-language line): a line break would part a "↳" line from its block.
+            summary = " ".join(result["summary"].split())
+            parts.append(LANG.t("summary", text=summary) + second(result, "summary_second", ""))
         answered = [a.split(":", 1)[1] for a in self.already if a.startswith("answered:")]
         for item in result.get("items") or []:
             if not isinstance(item, dict):
                 continue
-            kind, text = str(item.get("type") or ""), str(item.get("text") or "").strip()
+            kind, text = str(item.get("type") or ""), " ".join(str(item.get("text") or "").split())
             if not text:
                 continue
             seen = [a.split(":", 1)[1] for a in self.already if a.split(":", 1)[0] == kind]
@@ -2035,9 +2844,12 @@ class Copilot:
                 continue
             owner = (item.get("owner") or "").strip()
             label = ITEM_LABELS.get(kind, ITEM_LABELS["other_todo"])
+            other = item["second"].strip() if isinstance(item.get("second"), str) else ""   # text only, never a repr
             if kind == "other_todo" and owner:
                 text = f"{owner}{LANG.t('colon')}{text}"
-            parts.append(f"- {label}{LANG.t('colon')}{text}")
+                if other:                     # whose it is, in the second language's punctuation
+                    other = f"{owner}{'：' if i18n.text_language(other) == 'zh' else ': '}{other}"
+            parts.append(f"- {label}{LANG.t('colon')}{text}" + second({"second": other}))
             self.already.append(f"{kind}: {text}")
             notify(f"{label}{LANG.t('title_sep')}{title}", text, sound="Ping" if kind in TIER1 else "Glass",
                    kind=kind or "other_todo")
@@ -2050,7 +2862,7 @@ class Copilot:
             if any(realtime.similar(question, prev) for prev in answered):
                 log(f"tick: skipped duplicate explanation: {question[:40]}")
                 continue
-            parts.append(f"- 💡 **{question}**\n  " + answer.replace("\n", "\n  "))
+            parts.append(f"- 💡 **{question}**\n  " + answer.replace("\n", "\n  ") + second(q))
             self.already.append(f"answered: {question}")
             notify(f"💡 {question}", answer, kind="explain")
         if parts and self.notes:
@@ -2063,9 +2875,204 @@ class Copilot:
                     self.stream_lock.release()
 
 
+class Look:
+    """What RecordingTracker.look() found in one pass of the main loop."""
+
+    def __init__(self, state, **kw):
+        self.state = state            # "unknown", "none", "ours" or "foreign"
+        self.flap = False             # unknown because Minutes said "not recording" only for a moment so far
+        self.ended = None             # "ours" or "foreign": the recording in progress ended in Minutes this pass
+        self.followed = False         # ...one Minutes was seen recording, or we started (not only the auto flag's)
+        self.replaced = False         # ...and another one took its place at once
+        self.ended_start = None       # ...its start by Minutes' count, when known
+        self.finalize = False         # the last meeting (replaced, or gone and now another) is over: finish it now
+        self.new = False              # a recording started in Minutes itself, taken up this pass
+        self.back = None              # ours again: the snapshot main() kept when it ended
+        self.stop = False             # the user pressed Stop while it was gone: carry it out now
+        self.expired = False          # ours, kept for take-back, did not show again in time: over this pass
+        self.stop_dropped = None      # ...it did not show again in time, or another took its place: the title of
+                                      # the stop not carried out
+        self.start = None             # the recording in progress' start by Minutes' count, when known
+        self.first_start = False      # ...known for the first time this pass
+        self.__dict__.update(kw)
+
+    @property
+    def recording(self):
+        return self.state in ("ours", "foreign")
+
+
+class RecordingTracker:
+    """Which recording Minutes has, pass after pass of the main loop (G-04): ours (started by this engine, from the
+    app or for a call), foreign (started in Minutes itself), none, or unknown.
+
+    - Status: a "not recording" for the recording in progress counts only once said STATUS_FLAP_POLLS times in a
+      row (Minutes' status flaps); a failed status is unknown. Right after we start one (START_GRACE_SECS) the
+      status may lag: "not recording" then is no stop, but a recording reported is learnt.
+    - Identity: Minutes' own start of the recording (now - `duration_secs`) and its recorder's pid, compared by
+      recording_match(): the start decides, the pid is a hint. The stem files play no part: Minutes makes them
+      again on a device change, late, or not at all, and the previous recording's stay until it does.
+    - Take-back: ours that ended in Minutes is kept TAKE_BACK_SECS (`gone`, with main()'s snapshot of it); the same
+      recording again (recording_match True) is ours again. A recording is started over it only once Minutes said
+      "not recording" STATUS_FLAP_POLLS times in a row since (quiet_since_gone): one answer may be a flap.
+    - A Stop the user pressed while ours was gone is carried out if that recording shows again within the window;
+      never on a later one, nor on one we start: then the user is told (stop_dropped)."""
+
+    def __init__(self, ours=False):
+        self.kind = "ours" if ours else None      # the recording in progress, as far as we know
+        self.id = {}                               # {"start", "first_start", "slack", "pid", "longest"}
+        self.seen = False                          # Minutes said it records it in this run, or we started it
+        self.not_seen = 0                          # looks in a row that said "not recording" for it
+        self.issued = 0.0                          # when we last started one (`minutes record`)
+        self.gone = None                           # {"id", "at", "snapshot", "quiet"}
+        self.stop_for = None                       # the identity a Stop pressed while ours was gone is for
+        self._ended_id = {}
+
+    def _learn(self, start, pid, duration, slack=0.0, now=None):
+        if now is not None:
+            self.id["seen_at"] = now              # Minutes said it records it, this pass (ended_seen_at)
+        known = self.id.get("start")
+        if start is not None and (known is None
+                                  or abs(start - known) > START_MATCH_SECS + slack + self.id.get("slack", 0)):
+            if known is not None:
+                log(f"Minutes' start of the recording moved {start - known:+.0f} s: the same recording, counted anew")
+            self.id["start"], self.id["slack"] = start, slack
+            self.id.setdefault("first_start", start)   # its meeting file's: Minutes dates it from the first
+        if pid is not None:
+            self.id["pid"] = pid                  # with the same start: Minutes started its recorder again
+        if duration is not None:
+            self.id["longest"] = max(self.id.get("longest", 0), duration)
+
+    def _end(self):
+        self._ended_id = dict(self.id)
+        self.kind, self.id, self.seen, self.not_seen = None, {}, False, 0
+
+    def ended_seen_at(self):
+        """The last pass Minutes said it records the recording that ended last (or is kept for take-back)."""
+        return self._ended_id.get("seen_at")
+
+    def started(self, now):
+        """We started a recording (also ours again after lost call audio). Returns the title of the recording a
+        Stop was pressed for while it was gone, when that stop is now dropped (it is no longer waited for)."""
+        dropped = (self.gone["snapshot"].get("title") or "?") if self.gone and self.stop_for is not None else None
+        self.kind, self.id, self.seen, self.not_seen, self.issued = "ours", {}, True, 0, now
+        self.gone = self.stop_for = None
+        return dropped
+
+    def stopped(self):
+        """We stopped the recording in progress (the app's Stop, the auto stop, a restart that did not start)."""
+        self._end()
+        self.gone = self.stop_for = None
+
+    def keep(self, snapshot, now):
+        """Ours ended in Minutes: kept TAKE_BACK_SECS in case the same recording shows again."""
+        self.gone = {"id": self._ended_id, "at": now, "snapshot": snapshot, "quiet": 0, "issued": self.issued}
+
+    def quiet_since_gone(self, st=None):
+        """Whether a recording may be started without ending ours, which may show again: nothing kept, or Minutes
+        said "not recording" STATUS_FLAP_POLLS times in a row since it went (one answer can be a flap). `st`: a
+        status read just now, counted too."""
+        if not self.gone:
+            return True
+        if st is not None:
+            self.gone["quiet"] = self.gone["quiet"] + 1 if st.get("recording", True) is False else 0
+        return self.gone["quiet"] >= STATUS_FLAP_POLLS
+
+    def _gone_match(self, start, pid, slack):
+        """Whether the recording now is the one kept for take-back. One that ended before its start or pid was
+        learnt (Minutes' status lagged after our `minutes record` for longer than START_GRACE_SECS) is known only by
+        when we started it: a recording that began then is it."""
+        known, issued = self.gone["id"], self.gone.get("issued") or 0
+        if known.get("start") is None and known.get("pid") is None and issued:
+            # Begun when we started it (Minutes may count from its first frame: EARLY_SECS later at most); not one
+            # the user started there since, nor one whose start cannot be told.
+            jitter = START_MATCH_SECS + slack
+            return start is not None and -jitter <= start - issued <= EARLY_SECS + jitter
+        return bool(recording_match(known, start, pid, slack, gap=True))
+
+    def want_stop(self):
+        """The user pressed Stop while ours was gone. True when kept for it."""
+        if self.gone:
+            self.stop_for = dict(self.gone["id"])
+        return self.gone is not None
+
+    def look(self, st, now):
+        """One pass, with Minutes' status `st` ({} when unknown)."""
+        if "recording" not in st:
+            if self.gone:
+                self.gone["quiet"] = 0                # no answer: the "not recording" in a row start again
+            return Look("unknown")
+        says = bool(st.get("recording"))
+        grace = self.kind == "ours" and bool(self.issued) and now - self.issued < START_GRACE_SECS
+        (start, slack), pid = minutes_start(st, now), (st.get("pid") if says else None)
+        duration = st.get("duration_secs") if start is not None else None
+        if self.kind and not says and not grace:
+            self.not_seen += 1
+            if self.not_seen < STATUS_FLAP_POLLS:
+                if self.not_seen == 1:
+                    log("Minutes says no recording: waiting a moment before taking it as stopped")
+                return Look("unknown", flap=True)
+            ended, followed, ended_start = self.kind, self.seen, self.id.get("first_start")
+            self._end()
+            return Look("none", ended=ended, followed=followed, ended_start=ended_start)
+        gap, self.not_seen = self.not_seen > 0, 0
+        out = Look("none")
+        if self.gone and now - self.gone["at"] >= TAKE_BACK_SECS:
+            log(f"the recording {self.gone['snapshot'].get('title')!r} did not show again: over")
+            if self.stop_for is not None:
+                out.stop_dropped, self.stop_for = self.gone["snapshot"].get("title") or "?", None
+            self.gone, out.expired = None, True
+        if self.kind == "ours" and grace:
+            # Just started: "not recording" may lag; one reported that began before our `minutes record` is not ours.
+            if says and (start is None or start >= self.issued - START_MATCH_SECS - slack):
+                out.first_start = start is not None and self.id.get("start") is None
+                self._learn(start, pid, duration, slack, now if says else None)
+            out.state, out.start = "ours", self.id.get("start")
+            return out
+        if not says:
+            if self.gone:
+                self.gone["quiet"] += 1               # another "not recording" for it, in a row (quiet_since_gone)
+            return out
+        gone_title = (self.gone["snapshot"].get("title") or "?") if self.gone else None
+        if self.kind:
+            match = recording_match(self.id, start, pid, slack, gap=gap)
+            if match is not False:
+                out.first_start = start is not None and self.id.get("start") is None
+                self._learn(start, pid, duration, slack, now if says else None)
+                self.seen = True
+                out.state, out.start = self.kind, self.id.get("start")
+                return out
+            # Stopped and started again in Minutes, between two looks or while its status was off for a moment.
+            log(f"a new recording in Minutes (start {self.id.get('start')} -> {start}, pid {self.id.get('pid')} -> "
+                f"{pid})" + (": ours ended there" if self.kind == "ours" else ""))
+            out.ended, out.followed, out.replaced, out.finalize = self.kind, self.seen, True, True
+            out.ended_start = self.id.get("first_start")
+            self._end()
+        if self.gone and self._gone_match(start, pid, slack):
+            log(f"the recording {self.gone['snapshot'].get('title')!r} shows again in Minutes: ours again")
+            self.kind, self.id, self.seen = "ours", dict(self.gone["id"]), True
+            self._learn(start, pid, duration, slack, now if says else None)
+            out.state, out.back = "ours", self.gone["snapshot"]
+            self.gone = None
+        else:
+            if self.gone:
+                log(f"another recording in Minutes: {self.gone['snapshot'].get('title')!r} is over")
+                out.finalize, self.gone = True, None
+            self.kind, self.id, self.seen = "foreign", {}, True
+            self._learn(start, pid, duration, slack, now if says else None)
+            out.state, out.new, out.first_start = "foreign", True, start is not None
+        if self.stop_for is not None:
+            out.stop = out.back is not None           # the one stopped (taken back), or another
+            if not out.stop:
+                out.stop_dropped = gone_title         # another recording: the stop is not carried out on it
+            self.stop_for = None
+        out.start = self.id.get("start")
+        return out
+
+
 def main():
     log("autopilot started")
     MODEL_CHECK.check("startup")
+    safely("sharing watch", SCREEN_CAP.resume_watch)
     copilot = Copilot()
     others_since = None
     free_since = None
@@ -2075,8 +3082,10 @@ def main():
     title = auto_title or LANG.t("meeting")
     started_at = recording_started_at() if auto_recording else 0
     meeting_start = started_at        # the meeting's first start: a restart after lost call audio keeps it
-    foreign = False       # a recording started outside the autopilot (in Minutes itself)
-    foreign_stem = None   # its microphone stem (LiveASR.current_session), once there
+    tracker = RecordingTracker(ours=auto_recording)    # which recording Minutes has: ours, foreign, none
+    restored = auto_recording     # ours from before a restart: its start is Minutes' count, once read
+    call_over_since_gone = False  # the microphone was free since ours ended in Minutes: a call app now is a new call
+    mode_chosen_at = 0.0          # when the user last chose the mode in the app
     retention_proc = None
     cooldown_until = 0
     last_tick = 0
@@ -2084,7 +3093,8 @@ def main():
         retention_last = float(RETENTION_STAMP.read_text())
     except (OSError, ValueError):
         retention_last = 0.0
-    pending_done = None   # (stopped_at, title) while waiting for post-processing
+    pending_done = None   # (stopped_at, title, start, exact) while waiting for post-processing; exact: only the
+                          # meeting file of that start counts (another recording went on after it)
     manual = False        # a recording started from the Mac app: stopped by the user, or with its call
     manual_call = False   # ...a call was on during it: when the call ends, so does the recording
     web_call = False      # a browser had the microphone in this recording: its web-call sign keeps it going
@@ -2097,6 +3107,19 @@ def main():
 
     def publish(recording, processing, extra=()):
         """status.json for the Mac app; written every loop and right before slow Minutes calls."""
+        dnd_changed()
+        flush_notices()
+        problems = [p for p in (
+            config.LOAD_ERROR,
+            MODEL_CHECK.problem,
+            LANG.t("n_asr_missing").format(model=ASR_MISSING) if ASR_MISSING else None,
+            MINUTES_JOBS.problem,
+            RECORD_OUTCOMES.problem() if not recording else None,
+            *extra,
+            LANG.t("n_screen_denied") if recording and SCREEN_CAP.warned else None,
+            LANG.t("n_call_audio_lost") if recording and CALL_AUDIO.gave_up else None,
+            LANG.t("n_live_asr_stopped") if recording and (LIVE_ASR.failed_notified or STEM_KICK.warned)
+            else None) if p]
         control.write_status({
             "recording": recording, "title": title if recording else "",
             "started_at": started_at if recording else 0, "auto": auto_recording, "manual": manual,
@@ -2104,17 +3127,16 @@ def main():
             "notes": str(copilot.notes) if recording and copilot.notes else "",
             "meetings_dir": str(MEETINGS_DIR), "language": LANG.family, "open_viewer": OPEN_VIEWER,
             "asr_missing": ASR_MISSING, "mode": MODE.now if recording else "",
-            "problems": [p for p in (
-                config.LOAD_ERROR,
-                MODEL_CHECK.problem,
-                LANG.t("n_asr_missing").format(model=ASR_MISSING) if ASR_MISSING else None,
-                MINUTES_JOBS.problem,
-                RECORD_OUTCOMES.problem() if not recording else None,
-                *extra,
-                LANG.t("n_screen_denied") if recording and SCREEN_CAP.warned else None,
-                LANG.t("n_call_audio_lost") if recording and CALL_AUDIO.gave_up else None,
-                LANG.t("n_live_asr_stopped") if recording and LIVE_ASR.failed_notified else None) if p],
+            # Problems that do not disturb kept from popping up: here instead, for a while (lib/dnd.py).
+            "problems": problems + DND.held_problems(problems),
+            **DND.status(),
         })
+
+    def dnd_command(cmd):
+        """The do-not-disturb switch of the menu and the live-notes window ([notify] dnd_mode = "manual" only)."""
+        if not DND.set_manual(cmd == "dnd_on"):
+            log(f"{cmd} ignored: [notify] dnd_mode is {DND.mode}")
+        dnd_changed()
 
     pmset_read = [None, None]                 # [when, webrtc_owners()]: pmset can take seconds, asked every pass
 
@@ -2125,6 +3147,128 @@ def main():
 
     def in_browser_call(browsers_only=False):
         return browser_call(browsers_only, owners=owners_now())
+
+    def recording_ended(how, exact=False, start=None):
+        """The recording in progress ended. `how`: "user" (the app's Stop), "auto" (the auto stop), "lost" (stopped
+        to restart after lost call audio, not started again: the auto start may take the call back), "minutes"
+        (ended in Minutes itself; `exact`: another took its place), "unseen" (ours by the auto flag, never seen
+        recording in this run). `start`: Minutes' start of the recording that ended, when the tracker has let it go.
+        Returns what it changed, for take_back() to undo exactly that."""
+        nonlocal auto_recording, manual, manual_call, suppress_auto, cooldown_until, pending_done, restored
+        kept = {"auto": auto_recording, "manual": manual, "manual_call": manual_call, "web_call": web_call,
+                "title": title, "started_at": started_at, "meeting_start": meeting_start, "stopped": now,
+                "suppress_auto": suppress_auto, "cooldown_until": cooldown_until, "pending_done": pending_done,
+                "mode": (MODE.now, MODE.by_user)}
+        own = start if start is not None else tracker.id.get("first_start", started_at)   # this part's, not part 1's
+        if how in ("user", "auto", "lost"):
+            tracker.stopped()                            # we stopped it: nothing to take back
+        restored = False
+        if how != "unseen":
+            pending_done = (now, title, own, exact)      # followed for its meeting file and notice
+            RECORD_OUTCOMES.add(meeting_start, now, title)
+        if how in ("user", "auto", "minutes"):
+            cooldown_until = now + COOLDOWN_SECS
+        if how == "user":
+            suppress_auto = True                         # stopped during a call: not started again until it ends
+        elif how in ("minutes", "unseen") and (auto_recording or manual):
+            suppress_auto = bool(users)                  # stopped elsewhere mid-call: not started again at once
+        auto_recording = manual = manual_call = False
+        AUTO_FLAG.unlink(missing_ok=True)
+        return kept
+
+    def take_back(kept):
+        """Ours, ended in Minutes, shows again: as it was before recording_ended("minutes")."""
+        nonlocal auto_recording, manual, manual_call, web_call, title, started_at, meeting_start
+        nonlocal suppress_auto, cooldown_until, pending_done
+        auto_recording, manual, manual_call, web_call = kept["auto"], kept["manual"], kept["manual_call"], kept["web_call"]
+        title, started_at, meeting_start = kept["title"], kept["started_at"], kept["meeting_start"]
+        suppress_auto, cooldown_until, pending_done = kept["suppress_auto"], kept["cooldown_until"], kept["pending_done"]
+        if mode_chosen_at >= kept["stopped"]:
+            if MODE.room_kept:
+                manual_call = False                      # chosen in the gap: kept, and a room no call ends
+        else:
+            MODE.now, MODE.by_user = kept["mode"]        # the user's room stays one, transcript or not
+        MODE.write()                                     # the transcript's mode file says the same
+        LIVE_ASR.refused = None                          # its own files may be transcribed again
+        if auto_recording:
+            AUTO_FLAG.write_text(title)
+        RECORD_OUTCOMES.withdraw(meeting_start, kept["stopped"])
+        if not LIVE_ASR.running():
+            LIVE_ASR.session = None            # its transcriber ended with it: started again on the same transcript
+        # The screen capture, stopped for the gap, goes on into the same session (SCREEN_CAP.ensure, below).
+
+    def meeting_over(drained):
+        """The meeting recorded is over (also when another recording took its place at once): its screen capture
+        and video, the call watch, and once its transcript is complete (`drained`), the transcript's end."""
+        if SCREEN_CAP.session:
+            SCREEN_CAP.stop(watch=not SCREEN_CAP.paused)     # paused (maybe for privacy): no watch of the screen
+            log(f"screen capture stopped for {SCREEN_CAP.session}")
+            SCREEN_CAP.make_video(copilot.notes if copilot.session else None)
+            SCREEN_CAP.session, SCREEN_CAP.paused = None, False
+        if drained and LIVE_ASR.session:
+            # The meeting is over and its transcript complete: the next tick must not use it.
+            safely("learning voices", SCREEN_NAMER.finish)
+            if not STORE_VOICEPRINTS and LIVE_ASR.path:
+                speakers.speakers_path(LIVE_ASR.path).unlink(missing_ok=True)   # other people's voiceprints
+            LIVE_ASR.session = LIVE_ASR.path = None
+            LIVE_ASR.failed_notified = LIVE_ASR.revive = False
+            copilot.close()           # its notes, with any lines still held back for a streaming answer
+        LIVE_ASR.waiting_since = None
+        LIVE_ASR.switch = LIVE_ASR.carry_from = None
+        CALL_AUDIO.end_call()
+        STEM_KICK.reset()
+
+    def left_open():
+        """The meeting of ours that did not show again is over, but its transcript is still draining (refused)."""
+        return LIVE_ASR.session is not None and LIVE_ASR.session == LIVE_ASR.refused
+
+    def finish_for_another(new_start=None, counted=True):
+        """The meeting in progress (or kept for take-back) is over: another recording took its place (begun at
+        `new_start`: by Minutes' count, which may be late, or when we started it, `counted` False; when known). Its stem files may stay a while: the next recording's transcript
+        is not to take them up again. Its done notice is for its own meeting file only: the newest one may soon be
+        the other recording's."""
+        nonlocal pending_done
+        if pending_done:
+            pending_done = (*pending_done[:3], True)
+        # The live session is the new recording's only when the transcript moved to it (LiveASR.ensure) not for the
+        # same meeting's next part, no earlier than the pass the old recording was last seen going in Minutes (a
+        # switch while it went on was its own: a device change, or the meeting before it still draining), and, when
+        # Minutes' start of the new one is known, onto files made since it began (Minutes may count it from its first
+        # frame, up to EARLY_SECS late, read with the status' slack; the files' birth is floored to the second).
+        # A known limit: Minutes making ours' files anew in the very pass it was last seen, ours then ending and
+        # another recording begun in Minutes within the birth window (~EARLY_SECS) looks like the early-files case:
+        # those files are taken for the new recording's.
+        sw, seen_at = LIVE_ASR.switch, tracker.ended_seen_at()
+        moved = bool(LIVE_ASR.session and sw and not sw["carried"] and seen_at is not None and sw["at"] >= seen_at)
+        if moved and new_start is not None:
+            early = (EARLY_SECS + START_MATCH_SECS + tracker.id.get("slack", 0.0) if counted else 0) + 1
+            moved = session_born(LIVE_ASR.session) >= new_start - early
+        if moved:
+            # Its transcriber and capture were switched over then (LiveASR.ensure, ScreenCap.ensure): the old
+            # meeting's files are those it left.
+            old = sw["from"]
+            log(f"the live transcript is on {LIVE_ASR.session} already: {old} is over")
+            LIVE_ASR.refused, LIVE_ASR.switch = old or LIVE_ASR.refused, None
+            if old and not STORE_VOICEPRINTS:
+                speakers.speakers_path(LIVE_TRANSCRIPTS / f"{old}.jsonl").unlink(missing_ok=True)
+            CALL_AUDIO.end_call()
+            return
+        LIVE_ASR.halt()
+        LIVE_ASR.refused = LIVE_ASR.session or LIVE_ASR.refused     # no session: an earlier refusal still holds
+        meeting_over(drained=True)
+
+    def stop_dropped(gone_title):
+        log(f"stop pressed in the gap: not carried out on {gone_title!r}")
+        notify(LANG.t("n_stop_dropped"), LANG.t("n_stop_dropped_body", title=gone_title), category="recording")
+
+    def our_start_worked():
+        """`minutes record` worked: a recording of ours kept for take-back is over (not before: a failed start,
+        Minutes still recording it, takes nothing away), and so is a Stop pressed for it meanwhile (told)."""
+        if tracker.gone or left_open():
+            finish_for_another(now, counted=False)    # files from before our `minutes record` are not its
+        dropped = tracker.started(now)
+        if dropped:
+            stop_dropped(dropped)
 
     loops = 0
     while MAX_LOOPS is None or loops < MAX_LOOPS:
@@ -2138,84 +3282,132 @@ def main():
                 users = last_users          # no answer this time: the call timers below stay as they are
             last_users = users
             st = status()
-            if "recording" not in st:
-                # Status unknown (CLI busy/timeout): don't let a failed poll look like "stopped", but
-                # keep the app informed and honour pause/resume, which need no Minutes.
-                for command in control.take_commands(only=("pause_auto", "resume_auto")):
-                    control.set_paused(command["cmd"] == "pause_auto")   # start/stop wait for Minutes
-                publish(recording, False, (LANG.t("n_minutes_unresponsive"),))
+            seen = tracker.look(st, now)
+            if seen.state == "unknown":
+                # Status unknown (CLI busy/timeout), or "not recording" for a moment (a flap): don't let it look
+                # like "stopped", but keep the app informed and honour pause/resume and the do-not-disturb switch,
+                # which need no Minutes.
+                for command in control.take_commands(only=("pause_auto", "resume_auto", "dnd_on", "dnd_off")):
+                    if command["cmd"] in ("dnd_on", "dnd_off"):
+                        dnd_command(command["cmd"])
+                    else:
+                        control.set_paused(command["cmd"] == "pause_auto")   # start/stop wait for Minutes
+                DND.recording(recording or tracker.gone is not None)   # the last known: a room stays one meanwhile
+                publish(recording, bool(st.get("processing")),
+                        () if seen.flap else (LANG.t("n_minutes_unresponsive"),))
                 time.sleep(POLL_SECS)
                 continue
-            recording = bool(st.get("recording"))
-            # Status lags right after we start a recording; treat it as running for a grace period.
-            if (auto_recording or manual) and now - started_at < START_GRACE_SECS:
-                recording = True
-            stem = LiveASR.current_session() if recording else None
-            if foreign and stem and foreign_stem and stem != foreign_stem:
-                foreign = False          # stopped and started again in Minutes between two looks: a new recording
-            if recording and not auto_recording and not manual and not foreign:
+            if seen.ended == "ours":
+                log(("auto recording" if auto_recording else "a recording started from the app")
+                    + " ended elsewhere" + (" (another took its place)" if seen.replaced else ""))
+                kept = recording_ended("minutes" if seen.followed else "unseen", exact=seen.replaced,
+                                       start=seen.ended_start)
+                if seen.followed and not seen.replaced:
+                    tracker.keep(kept, now)
+                    call_over_since_gone = False     # the call it was in may go on: no auto start over it
+                    # Stopped in Minutes, maybe for privacy: no screen captured meanwhile. Its transcript and call
+                    # watch stay as they are, should it show again.
+                    SCREEN_CAP.pause()
+            if seen.ended == "foreign" and not seen.replaced and users:
+                # Stopped in Minutes mid-call: not started again at once. Not for the whole call: Minutes ends some
+                # by itself (silence, length, disk), and the user may want this call recorded.
+                cooldown_until = now + COOLDOWN_SECS
+            if seen.stop_dropped:
+                stop_dropped(seen.stop_dropped)
+            if seen.finalize:
+                finish_for_another(seen.start)   # another recording: nothing of the last one's call carries over
+                stop_retry_at, web_call = 0, False
+            elif seen.expired:
+                # Ours did not show again: its meeting is over now, before another recording is taken up (this
+                # pass) or started (the auto start is no longer held for it). Its files are no next one's.
+                LIVE_ASR.refused = LIVE_ASR.session or LIVE_ASR.refused
+                if seen.recording:
+                    finish_for_another(seen.start)
+                else:
+                    meeting_over(drained=not LIVE_ASR.running())
+            elif seen.new and left_open():
+                finish_for_another(seen.start)   # one started in Minutes while ours' transcript still drains
+            recording = seen.recording
+            if seen.back:
+                take_back(seen.back)
+            elif seen.new:
                 # Started in Minutes itself, or one this engine took up again after a restart (whose transcript
-                # keeps its mode). Decided before the app's commands, so that a switch in the menu wins.
-                foreign, title, started_at, foreign_stem = True, LANG.t("meeting"), recording_started_at(), stem
+                # keeps its mode). Its start is Minutes' own count. Decided before the app's commands, so that a
+                # switch in the menu wins.
+                title, started_at = LANG.t("meeting"), seen.start or now
                 meeting_start = started_at
                 MODE.start(*MODE.for_manual_start(users), file_wins=True)
-            elif foreign and not foreign_stem:
-                foreign_stem = stem
+            elif restored and seen.first_start:
+                started_at = meeting_start = seen.start      # ours from before a restart: Minutes' count
+                restored = False
+            DND.recording(recording or tracker.gone is not None)    # ours may show again: still its meeting
 
-            for command in control.take_commands():       # from the Mac app
+            commands = control.take_commands()
+            if seen.stop:
+                commands.insert(0, {"cmd": "stop"})         # pressed while it was gone: it is back
+            for command in commands:                        # from the Mac app
                 cmd = command.get("cmd")
                 log(f"app command: {cmd}")
                 if cmd in ("pause_auto", "resume_auto"):
                     control.set_paused(cmd == "pause_auto")
+                elif cmd in ("dnd_on", "dnd_off"):
+                    dnd_command(cmd)
                 elif cmd == "restart_when_idle":
                     restart_requested = True
                 elif cmd == "mode":            # also while Minutes' status is off for a moment
-                    kept = MODE.room_kept
+                    kept, mode_chosen_at = MODE.room_kept, now
                     MODE.set(command.get("mode"), by_user=True)
                     if not kept and MODE.room_kept:
                         manual_call = False    # a call before the chosen room does not end it either
                     if kept and not MODE.room_kept and free_since:
                         free_since = now       # the microphone was free already: the wait to stop starts now
+                elif cmd == "start" and not recording and tracker.gone and not tracker.quiet_since_gone(status()):
+                    # Ours may be recording still (its status was off): `minutes record` would end it. Taken back
+                    # on a next look instead; started once Minutes said "not recording" a few times in a row.
+                    log("start: Minutes records (or does not answer) while ours may show again: not starting another")
+                    notify(LANG.t("n_start_not_now"), LANG.t("n_start_not_now_body"), category="recording")
                 elif cmd == "start" and not recording:
                     title = LANG.t("meeting") + f" {datetime.now():%H%M}"
                     publish(recording, False)
                     r = run([MINUTES, "record", "--call", "--skip-audio-probe", "started from the app",
                              "--title", title, "--consent", "na"], timeout=30)
                     if r and r.returncode == 0:
+                        our_start_worked()
                         manual, manual_call, started_at, recording = True, False, now, True
                         meeting_start = now
                         MODE.start(*MODE.for_manual_start(users))
+                        recording_began()
                         MODEL_CHECK.check(title)
-                        notify(LANG.t("n_recording_started"), title)
+                        notify(LANG.t("n_recording_started"), title, category="recording")
                     else:
-                        notify(LANG.t("n_recording_failed"), (r.stderr if r else "")[-160:] or title, sound="Basso")
+                        notify(LANG.t("n_recording_failed"), (r.stderr if r else "")[-160:] or title, sound="Basso",
+                               category="problem")
                 elif cmd == "stop" and recording:
                     publish(recording, False)
                     r = run([MINUTES, "stop"], timeout=60)
                     if r and r.returncode == 0:
-                        auto_recording = manual = False
-                        suppress_auto = True
-                        AUTO_FLAG.unlink(missing_ok=True)
-                        cooldown_until = now + COOLDOWN_SECS
-                        pending_done = (now, title)
-                        RECORD_OUTCOMES.add(meeting_start, now, title)
+                        recording_ended("user")
                         recording = False
-                        notify(LANG.t("n_recording_stopped"), LANG.t("n_recording_stopped_body", title=title))
+                        notify(LANG.t("n_recording_stopped"), LANG.t("n_recording_stopped_body", title=title),
+                               category="recording")
                     else:
                         log(f"app stop failed: {(r.stderr or r.stdout)[-200:] if r else 'error'}")
-                        notify(LANG.t("n_stop_failed"), title, sound="Basso")
+                        notify(LANG.t("n_stop_failed"), title, sound="Basso", category="problem")
+                elif cmd == "stop" and tracker.want_stop():
+                    log("stop kept for the recording that ended in Minutes, should it show again")
             MODEL_CHECK.recheck()
             draining = LIVE_ASR.running()        # still transcribing the tail
             if recording:
                 safely("live transcriber", LIVE_ASR.ensure)
                 safely("capture watch", CAPTURE_WATCH.check)
+                safely("live files", STEM_KICK.check, now, started_at)
                 if (MODE.now == "room" and not MODE.by_user and users and not CALL_AUDIO.room_fallback
                         and MODE.set("call", by_user=False)):
-                    notify(LANG.t("n_mode_call"), LANG.t("n_mode_call_body"))
+                    notify(LANG.t("n_mode_call"), LANG.t("n_mode_call_body"), category="recording")
                 if CALL_AUDIO.back():
                     log("call audio back: call mode again")
                     if not CALL_AUDIO.quiet:
-                        notify(LANG.t("n_call_audio_back"), LANG.t("n_call_audio_back_body"))
+                        notify(LANG.t("n_call_audio_back"), LANG.t("n_call_audio_back_body"), category="recording")
                 CALL_AUDIO.since = meeting_start          # the call's start, a restart of the engine too
                 lost = safely("call audio", CALL_AUDIO.silent_secs, now, LIVE_ASR.path,
                               lambda: bool(users) or in_browser_call())
@@ -2228,7 +3420,6 @@ def main():
                     # capture again. The first part is kept and processed as usual.
                     CALL_AUDIO.restarted(now)
                     log(f"call audio silent for {lost} s: restarting the recording ({CALL_AUDIO.restarts})")
-                    LIVE_ASR.carry_from = LIVE_ASR.path
                     publish(recording, False)
                     r = run([MINUTES, "stop"], timeout=60)
                     stopped = bool(r and r.returncode == 0)
@@ -2236,22 +3427,24 @@ def main():
                              "--title", title, "--consent", "na"], timeout=30) if stopped else r
                     if stopped and r and r.returncode == 0:
                         started_at = now
+                        tracker.started(now)         # a new recording, ours still
+                        LIVE_ASR.carry_from = LIVE_ASR.path   # its files are this meeting's next part, and only its
                         notify(LANG.t("n_call_audio_lost"),
-                               LANG.t("n_call_audio_restarted_body", secs=lost, n=CALL_AUDIO.restarts), sound="Basso")
+                               LANG.t("n_call_audio_restarted_body", secs=lost, n=CALL_AUDIO.restarts), sound="Basso",
+                               category="problem")
                     else:
                         log(f"call audio restart failed: {((r.stderr or r.stdout)[-160:] if r else 'error')}")
                         CALL_AUDIO.gave_up = True
                         if not stopped and status().get("recording") and CALL_AUDIO.fall_back():
                             log("call audio lost for good: room mode for now")   # still recording, no call audio
-                            notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_room_body"), sound="Basso")
+                            notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_room_body"), sound="Basso",
+                                   category="problem")
                         else:
                             notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_lost_body", secs=lost),
-                                   sound="Basso")
+                                   sound="Basso", category="problem")
                         if stopped:      # stopped but not started again: the auto start takes the call back
-                            auto_recording = manual = recording = False
-                            AUTO_FLAG.unlink(missing_ok=True)
-                            pending_done = (now, title)
-                            RECORD_OUTCOMES.add(meeting_start, now, title)
+                            recording_ended("lost")
+                            recording = False
                 elif lost and not CALL_AUDIO.gave_up:
                     # Out of restarts, or a recording started in Minutes itself (not ours to restart).
                     CALL_AUDIO.gave_up = True
@@ -2259,10 +3452,13 @@ def main():
                     if CALL_AUDIO.fall_back():
                         log("call audio lost for good: room mode for now")
                         if not CALL_AUDIO.quiet:            # a capture that keeps breaking: no alert each time
-                            notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_room_body"), sound="Basso")
+                            notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_room_body"), sound="Basso",
+                                   category="problem")
                     else:
-                        notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_lost_body", secs=lost), sound="Basso")
-                safely("screen capture", SCREEN_CAP.ensure, LIVE_ASR.session)
+                        notify(LANG.t("n_call_audio_lost"), LANG.t("n_call_audio_lost_body", secs=lost), sound="Basso",
+                               category="problem")
+                safely("screen capture", SCREEN_CAP.ensure, LIVE_ASR.session,
+                       copilot.notes if copilot.session else None)
                 safely("screen permission", SCREEN_CAP.check_permission)
             if (recording or draining) and COPILOT_ENABLED:
                 safely("transcript feed", FEED.poll, copilot, title if (auto_recording or manual) else LANG.t("meeting"))
@@ -2277,10 +3473,21 @@ def main():
                 others_since = None
                 free_since = free_since or now
                 suppress_auto = False      # the call ended; the next one is recorded again
+                if tracker.gone and not call_over_since_gone and now - free_since >= STOP_AFTER_SECS:
+                    # The call ours was in is over as the auto stop would say: the microphone free for as long, and
+                    # no browser holding the call (muted in a web call, Chrome lets the microphone go: unmuted, that
+                    # call is no new one).
+                    browser = in_browser_call()
+                    call_over_since_gone = browser is False or (browser is None and not tracker.gone["snapshot"]
+                                                                .get("web_call"))
 
             # Auto start
+            # While ours may show again (tracker.gone), only for a new call (the last one over in between) and once
+            # Minutes said "not recording" a few times in a row, asked again too: `minutes record` would end a
+            # recording still running.
             if (AUTO_RECORD and not control.paused() and not suppress_auto and not recording and others_since
-                    and now - others_since >= START_AFTER_SECS and now >= cooldown_until):
+                    and now - others_since >= START_AFTER_SECS and now >= cooldown_until
+                    and (not tracker.gone or (call_over_since_gone and tracker.quiet_since_gone(status())))):
                 title = LANG.t("call_title", app=app_label(users), hhmm=f"{datetime.now():%H%M}")
                 publish(recording, False)
                 r = run([MINUTES, "record", "--call", "--skip-audio-probe", "autopilot: call may start silent",
@@ -2288,20 +3495,25 @@ def main():
                 ok = bool(r and r.returncode == 0)
                 log(f"auto start ({', '.join(users)}): {'ok' if ok else (r.stderr[-200:] if r else 'error')}")
                 if ok:
+                    our_start_worked()
                     auto_recording = True
                     started_at = meeting_start = now
                     MODE.start("call")
                     recording = True   # status polled above predates the start; don't treat it as "ended"
+                    recording_began()
                     AUTO_FLAG.write_text(title)
                     MODEL_CHECK.check(title)
-                    notify(LANG.t("n_recording_started"), LANG.t("n_recording_started_body", title=title, apps=", ".join(users)))
+                    notify(LANG.t("n_recording_started"),
+                           LANG.t("n_recording_started_body", title=title, apps=", ".join(users)), category="recording")
                     if CONSENT_REMINDER:
-                        notify(LANG.t("n_consent"), LANG.t("n_consent_body"), sound="Ping")
+                        notify(LANG.t("n_consent"), LANG.t("n_consent_body"), sound="Ping", category="recording")
                 else:
                     cooldown_until = now + 60
                     lines = ((r.stderr or r.stdout or "").strip().splitlines() if r else []) or ["unknown"]
                     reason = lines[-1]
-                    notify(LANG.t("n_recording_failed"), LANG.t("n_recording_failed_body", title=title, reason=reason[:160]), sound="Basso")
+                    notify(LANG.t("n_recording_failed"),
+                           LANG.t("n_recording_failed_body", title=title, reason=reason[:160]), sound="Basso",
+                           category="problem")
 
             # Auto stop: recordings we started, and those started from the app whose call has ended
             # A room the user chose (RecordingMode.room_kept) goes on when a call ends. A browser that still holds
@@ -2313,35 +3525,22 @@ def main():
                 r = run([MINUTES, "stop"], timeout=60)
                 if r and r.returncode == 0:
                     log("auto stop" + ("" if auto_recording else ": the call of a recording started from the app ended"))
-                    auto_recording = manual = manual_call = False
-                    AUTO_FLAG.unlink(missing_ok=True)
-                    cooldown_until = now + COOLDOWN_SECS
-                    pending_done = (now, title)
-                    RECORD_OUTCOMES.add(meeting_start, now, title)
-                    notify(LANG.t("n_recording_stopped"), LANG.t("n_recording_stopped_body", title=title))
+                    recording_ended("auto")
+                    notify(LANG.t("n_recording_stopped"), LANG.t("n_recording_stopped_body", title=title),
+                           category="recording")
                 else:
                     # Still ours: try again shortly rather than leaving Minutes recording for good.
                     log(f"auto stop failed: {((r.stderr or r.stdout)[-160:] if r else 'error')}")
                     if not stop_retry_at:
-                        notify(LANG.t("n_stop_failed"), title, sound="Basso")
+                        notify(LANG.t("n_stop_failed"), title, sound="Basso", category="problem")
                     stop_retry_at = now + 30
             if not recording:
                 stop_retry_at = 0
                 web_call = False         # a browser held this recording's call: its sign counts (auto stop)
 
-            if not recording and foreign:
-                foreign = False
-            if not recording and manual and now - started_at >= START_GRACE_SECS:
-                manual = False           # a recording started from the app ended elsewhere
-                suppress_auto = bool(users)
-            if not recording and auto_recording:
-                auto_recording = False   # stopped elsewhere (e.g. in Minutes): don't start it again mid-call
-                suppress_auto = bool(users)
-                AUTO_FLAG.unlink(missing_ok=True)
-                log("auto recording ended elsewhere")
-
             # Daily data lifecycle, only while idle.
-            if (not recording and not st.get("processing") and retention_proc is None
+            maybe_recording = recording or tracker.gone is not None    # ours may show again: no heavy jobs
+            if (not maybe_recording and not st.get("processing") and retention_proc is None
                     and now - retention_last >= 86400):
                 retention_last = now
                 RETENTION_STAMP.write_text(str(now))
@@ -2352,47 +3551,40 @@ def main():
                 log(f"retention finished (exit {retention_proc.returncode}); see state/retention.log")
                 retention_proc = None
 
-            if not recording and SCREEN_CAP.session:
-                SCREEN_CAP.stop()
-                log(f"screen capture stopped for {SCREEN_CAP.session}")
-                SCREEN_CAP.make_video(copilot.notes if copilot.session else None)
-                SCREEN_CAP.session = None
-            if not recording and not draining and LIVE_ASR.session:
-                # The meeting is over and its transcript complete: the next tick must not use it.
-                safely("learning voices", SCREEN_NAMER.finish)
-                if not STORE_VOICEPRINTS and LIVE_ASR.path:
-                    speakers.speakers_path(LIVE_ASR.path).unlink(missing_ok=True)   # other people's voiceprints
-                LIVE_ASR.session = LIVE_ASR.path = None
-                LIVE_ASR.failed_notified = False
-                LIVE_ASR.waiting_since = None
-                copilot.notes = copilot.session = None
-            if not recording:
-                LIVE_ASR.waiting_since = None
-                CALL_AUDIO.end_call()
+            if not recording and not tracker.gone:
+                # Not while ours may show again (TAKE_BACK_SECS): its call watch, screen capture and transcript go on.
+                meeting_over(drained=not draining)
 
             # Live copilot for any recording
             if COPILOT_ENABLED and (recording or draining) and now - last_tick >= TICK_SECS:
                 last_tick = now
                 copilot.tick(title if (auto_recording or manual) else LANG.t("meeting"))
 
-            # Post-meeting notice
-            if pending_done and not recording and not st.get("processing") and now - pending_done[0] > 10:
-                mds = sorted(MEETINGS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
-                if mds and mds[0].stat().st_mtime >= pending_done[0]:
-                    md = MEETING_RECORD.meeting_of(mds[0])        # a later part's file joins the first's
-                    notify(LANG.t("n_minutes_done"), md.name)
+            # A recording that ended has its meeting file. Logged only: its "notes ready" is MeetingRecord's, once for
+            # every meeting file, whoever started the recording (G-08).
+            if pending_done and now - pending_done[0] > 10 and not st.get("processing"):
+                stopped_at, _, start, exact = pending_done
+                md = RECORD_OUTCOMES.find(start) if start else None    # that recording's own (one scan a while)
+                if md is None and not exact and not maybe_recording:
+                    mds = sorted(MEETINGS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+                    if mds and mds[0].stat().st_mtime >= stopped_at:
+                        # The newest file, unless the folder read a moment ago now has the recording's own.
+                        md = (RECORD_OUTCOMES.find(start, fresh=True) if start else None) or mds[0]
+                if md is not None:
+                    md = MEETING_RECORD.meeting_of(md)            # a later part's file joins the first's
                     log(f"meeting done: {md}")
                     pending_done = None
-                elif now - pending_done[0] > 1800:
+                elif now - stopped_at > 1800:
                     pending_done = None
-            safely("meeting record", MEETING_RECORD.poll, bool(st.get("processing")), recording)
-            safely("minutes jobs", MINUTES_JOBS.poll, recording, bool(st.get("processing")))
-            safely("record outcomes", RECORD_OUTCOMES.poll, recording, bool(st.get("processing")))
+            safely("meeting record", MEETING_RECORD.poll, bool(st.get("processing")), maybe_recording)
+            safely("minutes jobs", MINUTES_JOBS.poll, maybe_recording, bool(st.get("processing")))
+            safely("record outcomes", RECORD_OUTCOMES.poll, maybe_recording, bool(st.get("processing")))
 
             publish(recording, bool(st.get("processing")))
 
             # Settings changed in the app: restart once nothing is in flight (launchd starts us again).
-            if (restart_requested and not recording and not draining and not st.get("processing")
+            # A shared screen watched after a meeting goes on: the next engine takes the watch up (resume_watch).
+            if (restart_requested and not recording and not tracker.gone and not draining and not st.get("processing")
                     and retention_proc is None and not SCREEN_CAP.video_running() and not MEETING_RECORD.proc
                     and (pending_done is None or now - pending_done[0] > 120)):
                 log("restarting on the app's request (idle)")

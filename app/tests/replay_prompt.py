@@ -55,7 +55,7 @@ def main():
         prompt = ap.PROMPT.format(name=ap.USER_NAME, aliases="、".join(ap.USER_ALIASES),
                                   already="\n".join(f"- {a}" for a in already[-40:]) or none,
                                   context=fmt(old[-30:]), new=fmt(new), screen=ap.LANG.t("screen_unchanged"),
-                                  image_note="", known=none)
+                                  image_note="", known=none, bilingual="")
         out = (ap.ask_model(prompt, timeout=180) or "").strip()
         try:
             result = json.loads(out[out.find("{"): out.rfind("}") + 1])

@@ -52,7 +52,7 @@ def main():
                 elif asr.is_echo(asr.rms(audio[a:b]), asr.rms(call[a:b])):
                     echoes += 1
                     continue
-            segs.append(tr.transcribe_segment(audio[a:b], s, e))
+            segs.append(tr.transcribe_segment(audio[a:b], s, e, track=stem))
         took = time.time() - t
         if stem == "voice":
             print(f"  dropped {echoes} microphone segments as call echo, {others} as not the user's voice (or echo)",

@@ -99,6 +99,25 @@ class ConfigLoading(unittest.TestCase):
         finally:
             i18n.macos_language = saved
 
+    def test_bilingual_and_the_meeting_language(self):
+        c = self.config
+        cfg = c.load()                                                       # the example's defaults: all on, auto
+        self.assertEqual(c.bilingual(cfg), {"second_language": "auto", "answers": True, "subtitles": True,
+                                            "notes": True})
+        self.assertEqual(c.meeting_language(cfg), "auto")
+        mine = {"bilingual": {"second_language": " en ", "subtitles": False, "notes": "yes"}}
+        self.assertEqual(c.bilingual(mine), {"second_language": "en", "answers": True, "subtitles": False,
+                                             "notes": True})                  # a value of the wrong type: the default
+        self.assertEqual(c.bilingual({"bilingual": {"second_language": ""}})["second_language"], "auto")
+        for not_a_table in (False, "off", 1):                                 # "bilingual = false": the defaults
+            self.assertEqual(c.bilingual({"bilingual": not_a_table}), c.bilingual({}), not_a_table)
+        # Read as the App's Settings reads it: any case, "_" for "-"; Chinese and English only, anything else auto.
+        for written, meant in (("Auto", "auto"), ("zh_CN", "zh-CN"), ("ZH-tw", "zh-TW"), ("EN", "en"), ("pt-BR", "auto"),
+                               ("ja", "auto")):
+            self.assertEqual(c.bilingual({"bilingual": {"second_language": written}})["second_language"], meant, written)
+        for value, meant in (("zh", "zh"), ("EN", "en"), ("mixed", "mixed"), ("klingon", "auto"), ("", "auto")):
+            self.assertEqual(c.meeting_language({"asr": {"language": value}}), meant, value)
+
     def test_asr_model_resolution(self):
         c = self.config
         zh = {"user": {"language": "zh-TW"}, "asr": {"primary_model": "auto", "fallback_model": "auto"}}

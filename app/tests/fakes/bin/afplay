@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake afplay: records the call (StemKick plays a second of silence to unblock Minutes' live files).
+[ -n "$MC_FAKE_DIR" ] && printf 'afplay\t["%s"]\n' "$1" >> "$MC_FAKE_DIR/calls.log"
+exit 0

@@ -1,7 +1,7 @@
 """File-based bridge between the background program and the Mac app.
 
 The autopilot writes state/status.json on every loop; the app reads it. The app asks for things by
-dropping JSON files into state/commands/ ({"cmd": "start" | "stop" | "pause_auto" | "resume_auto" |
+dropping JSON files into state/commands/ ({"cmd": "start" | "stop" | "pause_auto" | "resume_auto" | "dnd_on" | "dnd_off" |
 "restart_when_idle"}); the autopilot runs and deletes them. restart_when_idle (after the settings
 changed) makes it exit once no meeting is recorded or being wrapped up; launchd starts it again. The app touches state/app.heartbeat while it runs, so the
 autopilot knows to leave the live notes to the app's window instead of opening Terminal.

@@ -20,6 +20,11 @@ you something, it writes an answer you can use.
   risks and questions put to you, and notifies you about the ones that matter.
 - **Instant answers.** A question in the meeting, or a term you may not know, gets an answer within a few
   seconds, checked in the background with a web search.
+- **Chinese and English.** In a meeting held in the other language, a question gets an answer in that language
+  to read out, with the same in yours below it; what the others say is translated into yours under their line,
+  like subtitles; the notes and explanations come in both languages. A meeting in your own language stays as it
+  is (unless you pick a second language in Settings). Each can be switched off in Settings, and *Translations* in
+  the notes window folds them away for now.
 - **Reads the screen.** Shared slides and documents are turned into text the model can use.
 - **After the meeting**: the full transcript and a summary, written by the [Minutes](https://github.com/silverstein/minutes) app.
 

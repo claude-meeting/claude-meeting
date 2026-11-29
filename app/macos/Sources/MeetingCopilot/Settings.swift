@@ -12,6 +12,12 @@ final class SettingsModel: ObservableObject {
     @Published var manualMode = "auto"
     @Published var micDevice = ""
     @Published var microphones: [String] = []
+    @Published var meetingLanguage = "auto"    // [asr] language
+    // [bilingual]: the second language, and each of its three parts on its own.
+    @Published var secondLanguage = "auto"
+    @Published var bilingualAnswers = true
+    @Published var bilingualSubtitles = true
+    @Published var bilingualNotes = true
     @Published var explainEnabled = true
     @Published var detail = "medium"
     @Published var answerModel = SettingsModel.strongModel
@@ -24,6 +30,8 @@ final class SettingsModel: ObservableObject {
     @Published var vision = false
     @Published var apiKey = ""           // typed now; the saved key is never read back into the window
     @Published var apiKeySaved = false
+    @Published var claudeToken = ""      // typed now; the saved token is never read back into the window
+    @Published var claudeTokenSaved = false
     @Published var testResult = ""
     @Published var testing = false
     @Published var webVerify = true
@@ -32,6 +40,11 @@ final class SettingsModel: ObservableObject {
     @Published var screenTarget = "all"
     @Published var sendImages = true
     @Published var notifyTypes: Set<String> = []
+    // [notify] dnd_*: do not disturb (DoNotDisturb in MeetingCopilotCore, app/lib/dnd.py).
+    @Published var dndMode = "auto"
+    @Published var dndAutoWhen: Set<String> = Set(DoNotDisturb.situations)
+    @Published var dndAutoAllow: Set<String> = []
+    @Published var dndManualAllow: Set<String> = []
     @Published var retention: [String: Int] = [:]
     @Published var status = ""
     @Published var busy = false
@@ -44,6 +57,15 @@ final class SettingsModel: ObservableObject {
                               "decision", "deadline", "risk", "other_todo"]
     static let retentionKeys = ["audio_days", "screenshots_days", "video_days", "live_notes_days",
                                 "transcripts_days", "voiceprints_days"]
+    static let meetingLanguages = ["auto", "zh", "en", "mixed"]
+    /// Second languages, each in its own name: bilingual features work between Chinese and English.
+    static let secondLanguages: [(code: String, name: String)] = [("en", "English"), ("zh-TW", "繁體中文"), ("zh-CN", "简体中文")]
+
+    /// Those offered for the language chosen above: not the user's own, which the engine takes as auto.
+    var offeredSecondLanguages: [(code: String, name: String)] {
+        let codes = Bilingual.secondLanguages(forFamily: L.family(language.isEmpty ? (Locale.preferredLanguages.first ?? "") : language))
+        return Self.secondLanguages.filter { codes.contains($0.code) }
+    }
     private var loaded: [String: AnyHashable] = [:]
     let engine: Engine
 
@@ -74,6 +96,12 @@ final class SettingsModel: ObservableObject {
             manualMode = ["auto", "room", "call"].contains(mode) ? mode : "auto"   // what the engine does with it
             micDevice = sec("audio")["mic_device"] as? String ?? ""
             microphones = root["microphones"] as? [String] ?? []
+            meetingLanguage = Bilingual.meetingLanguage(sec("asr")["language"] as? String ?? "")
+            secondLanguage = Bilingual.secondLanguage(sec("bilingual")["second_language"] as? String ?? "",
+                                                      offered: offeredSecondLanguages.map(\.code))
+            bilingualAnswers = sec("bilingual")["answers"] as? Bool ?? true
+            bilingualSubtitles = sec("bilingual")["subtitles"] as? Bool ?? true
+            bilingualNotes = sec("bilingual")["notes"] as? Bool ?? true
             explainEnabled = sec("explain")["enabled"] as? Bool ?? true
             detail = sec("explain")["detail"] as? String ?? "medium"
             answerModel = sec("explain")["answer_model"] as? String ?? Self.strongModel
@@ -84,12 +112,19 @@ final class SettingsModel: ObservableObject {
             vision = sec("llm")["vision"] as? Bool ?? false
             apiKey = ""
             apiKeySaved = root["api_key_set"] as? Bool ?? false
+            claudeToken = ""
+            if let saved = root["claude_token_set"] as? Bool { claudeTokenSaved = saved }   // null: the keychain did not answer
             webVerify = sec("explain")["web_verify"] as? Bool ?? true
             openViewer = sec("copilot")["open_viewer"] as? Bool ?? true
             screenEnabled = sec("screen")["enabled"] as? Bool ?? true
             screenTarget = sec("screen")["target"] as? String ?? "all"
             sendImages = sec("screen")["send_images"] as? Bool ?? true
             notifyTypes = Set(sec("notify")["types"] as? [String] ?? [])
+            let dnd = sec("notify")["dnd_mode"] as? String ?? "auto"
+            dndMode = ["auto", "manual"].contains(dnd) ? dnd : "auto"     // what the engine does with it
+            dndAutoWhen = Set(sec("notify")["dnd_auto_when"] as? [String] ?? DoNotDisturb.situations)
+            dndAutoAllow = Set(sec("notify")["dnd_auto_allow"] as? [String] ?? [])
+            dndManualAllow = Set(sec("notify")["dnd_manual_allow"] as? [String] ?? [])
             retention = Dictionary(uniqueKeysWithValues: Self.retentionKeys.map { ($0, sec("retention")[$0] as? Int ?? 0) })
             loaded = current
             isLoaded = true
@@ -102,7 +137,9 @@ final class SettingsModel: ObservableObject {
             "user.name": name,
             "user.aliases": aliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty },
             "user.language": language, "autopilot.auto_record": autoRecord, "autopilot.manual_mode": manualMode,
-            "audio.mic_device": micDevice,
+            "audio.mic_device": micDevice, "asr.language": meetingLanguage,
+            "bilingual.second_language": secondLanguage, "bilingual.answers": bilingualAnswers,
+            "bilingual.subtitles": bilingualSubtitles, "bilingual.notes": bilingualNotes,
             "explain.enabled": explainEnabled, "explain.detail": detail, "explain.web_verify": webVerify,
             "explain.answer_model": answerModel,
             "llm.provider": provider, "llm.base_url": baseURL.trimmingCharacters(in: .whitespaces),
@@ -111,6 +148,10 @@ final class SettingsModel: ObservableObject {
             "copilot.open_viewer": openViewer, "screen.enabled": screenEnabled, "screen.target": screenTarget,
             "screen.send_images": sendImages,
             "notify.types": Self.notifyKinds.filter { notifyTypes.contains($0) },
+            "notify.dnd_mode": dndMode,
+            "notify.dnd_auto_when": DoNotDisturb.situations.filter { dndAutoWhen.contains($0) },
+            "notify.dnd_auto_allow": DoNotDisturb.categories.filter { dndAutoAllow.contains($0) },
+            "notify.dnd_manual_allow": DoNotDisturb.categories.filter { dndManualAllow.contains($0) },
         ]
         for (k, days) in retention { v["retention.\(k)"] = days }
         return v
@@ -120,16 +161,26 @@ final class SettingsModel: ObservableObject {
         guard isLoaded, !busy else { return }
         let changes = current.filter { loaded[$0.key] != $0.value }
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !changes.isEmpty || !key.isEmpty else { status = L.t("settings_no_change"); return }
+        let token = UserConfig.token(claudeToken)
+        guard !changes.isEmpty || !key.isEmpty || !token.isEmpty else { status = L.t("settings_no_change"); return }
         guard let data = try? JSONSerialization.data(withJSONObject: changes.mapValues { $0.base }),
               let json = String(data: data, encoding: .utf8) else { return }
         busy = true
         Task {
             var out = "\"ok\": true"
+            var keySaved = false                           // the engine reads it at its start: restart it then
             if !key.isEmpty {                              // on stdin: arguments can be listed by other programs
                 let r = await Shell.runStatus(python, [cli, "set-key"], timeout: 30, input: key)
                 out = r.code == 0 ? r.out : r.out + "\n" + r.err
-                if out.contains("\"ok\": true") { apiKey = ""; apiKeySaved = true }
+                if out.contains("\"ok\": true") { apiKey = ""; apiKeySaved = true; keySaved = true }
+            }
+            if out.contains("\"ok\": true"), !token.isEmpty {     // on stdin, into the keychain
+                let r = await Shell.runStatus(python, [cli, "set-claude-token"], timeout: 30, input: token)
+                if r.out.contains("\"ok\": true") {
+                    claudeToken = ""; claudeTokenSaved = true
+                } else {
+                    out = L.t(r.out.contains("not_a_token") ? "s_claude_token_bad" : "s_claude_token_keychain")
+                }
             }
             if out.contains("\"ok\": true"), !changes.isEmpty { out = await run([cli, "set", json]) }
             if out.contains("\"ok\": true") {
@@ -141,9 +192,25 @@ final class SettingsModel: ObservableObject {
                 engine.restartWhenIdle()               // the service restarts itself once nothing is in flight
                 status = L.t(engine.status.recording || engine.status.processing ? "settings_saved_later" : "settings_saved")
             } else {
+                if keySaved { engine.restartWhenIdle() }  // the key was saved before the token failed
                 status = L.t("settings_save_failed") + " " + out.suffix(200)
             }
             busy = false
+        }
+    }
+
+    /// Claude Code's own sign-in again: the token leaves the keychain.
+    func removeClaudeToken() {
+        guard !busy else { return }               // not while a save writes the token
+        busy = true
+        Task {
+            defer { busy = false }
+            if await run([cli, "clear-claude-token"]).contains("\"ok\": true") {
+                claudeTokenSaved = false
+                engine.restartWhenIdle()
+            } else {
+                status = L.t("s_claude_token_keychain")
+            }
         }
     }
 
@@ -157,18 +224,23 @@ final class SettingsModel: ObservableObject {
         guard let data = try? JSONSerialization.data(withJSONObject: typed), let json = String(data: data, encoding: .utf8)
         else { return }
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = UserConfig.token(claudeToken)
+        // What is typed and not saved yet: the other service's key, or the Claude token.
+        let typedSecret = provider == "openai" ? key : token
+        let flag = provider == "openai" ? "--key-stdin" : "--claude-token-stdin"
         testing = true
         testResult = ""
         Task {
-            let r = await Shell.runStatus(python, [cli, "llm-test", json] + (key.isEmpty ? [] : ["--key-stdin"]),
-                                          timeout: 90, input: key.isEmpty ? nil : key)
+            let r = await Shell.runStatus(python, [cli, "llm-test", json] + (typedSecret.isEmpty ? [] : [flag]),
+                                          timeout: 120, input: typedSecret.isEmpty ? nil : typedSecret)
             let line = r.out.split(separator: "\n").last { $0.hasPrefix("{") }.map(String.init) ?? ""
             let reply = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] ?? [:]
             if reply["ok"] as? Bool == true {
                 testResult = L.t("s_test_ok") + (reply["reply"] as? String ?? "")
             } else {
                 let why = reply["error"] as? String ?? String((r.err.isEmpty ? r.out : r.err).suffix(200))
-                let known = ["no_url", "no_model", "rejected", "missing", "signed_out"].contains(why)
+                let known = ["no_url", "no_model", "rejected", "missing", "signed_out", "token_rejected",
+                             "keychain_locked", "env_token_rejected"].contains(why)
                 let which = (reply["model"] as? String).map { known ? "" : "\($0) " } ?? ""    // which model failed
                 testResult = L.t("s_test_failed") + which + (known ? L.t("s_test_" + why) : why)
             }
@@ -184,6 +256,21 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
+
+    /// A checkbox for one name in one of the model's sets.
+    private func toggle(_ set: ReferenceWritableKeyPath<SettingsModel, Set<String>>, _ name: String) -> Binding<Bool> {
+        Binding(get: { model[keyPath: set].contains(name) },
+                set: { on in if on { model[keyPath: set].insert(name) } else { model[keyPath: set].remove(name) } })
+    }
+
+    /// Do not disturb's exceptions: every category, the engine's own notices included, none ticked by default.
+    private func exceptions(_ title: String, _ set: ReferenceWritableKeyPath<SettingsModel, Set<String>>) -> some View {
+        DisclosureGroup(title + (model[keyPath: set].isEmpty ? "" : " (\(model[keyPath: set].count))")) {
+            ForEach(DoNotDisturb.categories, id: \.self) { category in
+                Toggle(L.t(DoNotDisturb.label(category)), isOn: toggle(set, category))
+            }
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -213,6 +300,23 @@ struct SettingsView: View {
                             Text(model.micDevice).tag(model.micDevice)
                         }
                     }
+                    Picker(L.t("s_meeting_language"), selection: $model.meetingLanguage) {
+                        ForEach(SettingsModel.meetingLanguages, id: \.self) { Text(L.t("s_meeting_language_" + $0)).tag($0) }
+                    }
+                }
+                Section(L.t("s_bilingual")) {
+                    Picker(L.t("s_second_language"), selection: $model.secondLanguage) {
+                        Text(L.t("s_second_language_auto")).tag("auto")
+                        ForEach(model.offeredSecondLanguages, id: \.code) { Text($0.name).tag($0.code) }
+                    }
+                    .onChange(of: model.language) {             // now the user's own: the engine's auto
+                        if !model.offeredSecondLanguages.contains(where: { $0.code == model.secondLanguage }) {
+                            model.secondLanguage = "auto"
+                        }
+                    }
+                    Toggle(L.t("s_bilingual_answers"), isOn: $model.bilingualAnswers)
+                    Toggle(L.t("s_bilingual_subtitles"), isOn: $model.bilingualSubtitles)
+                    Toggle(L.t("s_bilingual_notes"), isOn: $model.bilingualNotes)
                 }
                 Section(L.t("s_model")) {
                     Picker(L.t("s_provider"), selection: $model.provider) {
@@ -229,6 +333,16 @@ struct SettingsView: View {
                         Text(L.t("s_other_note")).font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
+                        SecureField(L.t("s_claude_token"), text: $model.claudeToken,
+                                    prompt: Text(L.t(model.claudeTokenSaved ? "s_claude_token_saved" : "s_claude_token_none")))
+                        HStack {
+                            Text(L.t("s_claude_token_help")).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if model.claudeTokenSaved {
+                                Spacer()
+                                Button(L.t("s_claude_token_remove")) { model.removeClaudeToken() }.controlSize(.small)
+                            }
+                        }
                         Picker(L.t("s_answer_model"), selection: $model.answerModel) {
                             Text(L.t("s_answer_model_strong")).tag(SettingsModel.strongModel)
                             Text(L.t("s_answer_model_fast")).tag(SettingsModel.fastModel)
@@ -272,6 +386,28 @@ struct SettingsView: View {
                         Toggle(L.t("n_" + kind), isOn: Binding(
                             get: { model.notifyTypes.contains(kind) },
                             set: { on in if on { model.notifyTypes.insert(kind) } else { model.notifyTypes.remove(kind) } }))
+                    }
+                }
+                Section(L.t("s_dnd")) {
+                    Text(L.t("s_dnd_intro")).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Picker(L.t("s_dnd_mode"), selection: $model.dndMode) {
+                        Text(L.t("s_dnd_mode_auto")).tag("auto")
+                        Text(L.t("s_dnd_mode_manual")).tag("manual")
+                    }
+                    if model.dndMode == "auto" {
+                        ForEach(DoNotDisturb.situations, id: \.self) { situation in
+                            Toggle(L.t("s_dnd_when_" + situation), isOn: toggle(\.dndAutoWhen, situation))
+                        }
+                        Text(L.t("s_dnd_detect_note")).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        exceptions(L.t("s_dnd_auto_allow"), \.dndAutoAllow)
+                        if !model.dndAutoAllow.isEmpty {
+                            Label(L.t("s_dnd_allow_warning"), systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        exceptions(L.t("s_dnd_manual_allow"), \.dndManualAllow)
                     }
                 }
                 Section(L.t("s_retention")) {

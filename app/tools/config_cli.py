@@ -4,7 +4,11 @@
   config_cli.py set '<json>'                {"section.key": value, ...} into your config.toml
   config_cli.py set-key                     the model service's key, read from stdin, into [llm] api_key_file
                                             (only you can read the file; an empty stdin removes it)
-  config_cli.py llm-test ['<json>'] [--key-stdin]
+  config_cli.py set-claude-token            a long-lived Claude token (claude setup-token), read from stdin, into
+                                            the login keychain (whitespace inside it, a wrapped line, left out);
+                                            {"ok": false, "error": "not_a_token"|"keychain"}
+  config_cli.py clear-claude-token          removes it (Claude Code's own sign-in is used again)
+  config_cli.py llm-test ['<json>'] [--key-stdin | --claude-token-stdin]
                                             ask the model for one word, with the saved [llm] settings or with
                                             {"key": value} of [llm] in their place (--key-stdin: a key on stdin
                                             instead of the saved one); prints {"ok": true, "reply": ...} or
@@ -60,7 +64,13 @@ def set_key(key):
     os.replace(tmp, path)
 
 
-def llm_test(overrides, key):
+def claude_token_set():
+    """Whether a Claude token is saved: the keychain's answer, else (locked, no answer) what was noted on saving."""
+    saved = llm.token_saved()
+    return llm.token_mark().exists() if saved is None else saved
+
+
+def llm_test(overrides, key, token=""):
     """One short question to the model the settings name: does the address answer, is the key taken, is there
     such a model? The reply's first words come back so the user sees it is their model talking."""
     cfg = config.load()
@@ -68,7 +78,13 @@ def llm_test(overrides, key):
     provider, models = llm.from_config(cfg, config.claude_cli(cfg))
     if key and hasattr(provider, "key"):
         provider.key = key
-    problem = provider.problem()
+    if token and isinstance(provider, llm.ClaudeCLI):
+        provider = llm.ClaudeCLI(provider.path, token=token)   # the token typed, not saved yet: the calls try it
+    elif isinstance(provider, llm.ClaudeCLI):
+        provider.env(wait=True)
+        if provider.keychain_misses and llm.token_mark().exists():   # saved, not given: not Claude Code's sign-in
+            return {"ok": False, "error": "keychain_locked"}
+    problem = provider.problem(wait=True)         # its checks are waited for: none outlives this tool
     if problem:
         return {"ok": False, "error": problem}
     reply = ""
@@ -76,6 +92,9 @@ def llm_test(overrides, key):
         try:
             answer = provider.complete("Reply with the single word OK.", model, timeout=45)
         except llm.LLMError as e:
+            refused = getattr(provider, "auth_failed", None)
+            if refused:
+                return {"ok": False, "error": refused[1]}
             return {"ok": False, "error": str(e)[:300], "model": model}
         reply = reply or answer
     return {"ok": True, "reply": reply.strip()[:80], "model": models["answer"]}
@@ -84,15 +103,23 @@ def llm_test(overrides, key):
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "get":
         cfg = config.load()
-        print(json.dumps({"config": cfg, "microphones": microphones(), "api_key_set": key_file(cfg).exists()},
-                         ensure_ascii=False))
+        print(json.dumps({"config": cfg, "microphones": microphones(), "api_key_set": key_file(cfg).exists(),
+                          "claude_token_set": claude_token_set()}, ensure_ascii=False))
+    elif len(sys.argv) == 2 and sys.argv[1] == "set-claude-token":
+        why = llm.save_token(sys.stdin.read().strip())
+        print(json.dumps({"ok": True} if why is None else {"ok": False, "error": why}))
+    elif len(sys.argv) == 2 and sys.argv[1] == "clear-claude-token":
+        print(json.dumps({"ok": llm.clear_token()}))
     elif len(sys.argv) == 2 and sys.argv[1] == "set-key":
         set_key(sys.stdin.read().strip())
         print(json.dumps({"ok": True}))
     elif len(sys.argv) >= 2 and sys.argv[1] == "llm-test":
-        rest = [a for a in sys.argv[2:] if a != "--key-stdin"]
-        key = sys.stdin.read().strip() if "--key-stdin" in sys.argv[2:] else ""
-        print(json.dumps(llm_test(json.loads(rest[0]) if rest else {}, key), ensure_ascii=False))
+        flags = ("--key-stdin", "--claude-token-stdin")
+        rest = [a for a in sys.argv[2:] if a not in flags]
+        typed = sys.stdin.read().strip() if any(f in sys.argv[2:] for f in flags) else ""
+        key = typed if "--key-stdin" in sys.argv[2:] else ""
+        token = llm.clean_token(typed) if "--claude-token-stdin" in sys.argv[2:] else ""   # wrapped: one line
+        print(json.dumps(llm_test(json.loads(rest[0]) if rest else {}, key, token), ensure_ascii=False))
     elif len(sys.argv) == 3 and sys.argv[1] == "set":
         changes = json.loads(sys.argv[2])
         path = config.USER_CONFIG

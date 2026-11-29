@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -61,8 +62,10 @@ class ProcessHelpers(Base):
 
     def test_mic_users_filters_system_and_own_processes(self):
         self.sb.mic_users("us.zoom.xos", "com.apple.Sound-Settings", "/Applications/Minutes.app/Contents/MacOS/minutes",
-                          "corespeechd", "com.meeting-copilot.app")
-        self.assertEqual(self.ap.mic_users(), ["us.zoom.xos"])
+                          "corespeechd", "com.meeting-copilot.app",
+                          "com.apple.CoreSpeech", "com.apple.VoiceOver",     # as macOS reports them (issue #8)
+                          "/Applications/zoom.us.app/Contents/MacOS/zoom.us")   # a path: still a call
+        self.assertEqual(self.ap.mic_users(), ["us.zoom.xos", "/Applications/zoom.us.app/Contents/MacOS/zoom.us"])
         self.sb.flag("mic-users.txt", False)
         self.assertEqual(self.ap.mic_users(), [])
         self.sb.flag("mic-users-fail")
@@ -168,11 +171,23 @@ class ProcessHelpers(Base):
 
 
 class ModelCheck(Base):
+    def settle(self, auth):
+        """Let the provider's background checks end and the next recheck take their verdict, as the main loop
+        does a moment later."""
+        for _ in range(5):
+            for thread in (self.ap.LLM.probe, self.ap.LLM.reader):
+                if thread is not None:
+                    thread.join()
+            auth.recheck()
+            if not auth.pending:
+                return
+
     def test_one_warning_per_meeting_and_recheck(self):
         ap = self.ap
         auth = ap.ModelCheck()
         self.sb.flag("claude-signed-out")
         auth.check("m1")
+        self.settle(auth)                                                    # checked in the background
         self.assertIsNotNone(auth.problem)
         self.assertEqual(len(self.sb.notifications()), 1)
         auth.checked_at = 0
@@ -183,7 +198,128 @@ class ModelCheck(Base):
         auth.recheck()                                                       # too soon: nothing
         self.sb.flag("claude-signed-out", False)
         auth.checked_at = 0
+        ap.LLM.status_at = 0
         auth.recheck()
+        self.settle(auth)
+        self.assertIsNone(auth.problem)
+        self.assertIn("ok again", self.sb.log())
+
+    def test_a_slow_check_never_holds_up_the_main_loop(self):
+        # Every 30 s while a problem shows: `claude auth status` (up to 20 s) must not run on the main loop.
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("claude-signed-out")
+        auth.check("m1")
+        self.settle(auth)
+        self.assertIsNotNone(auth.problem)
+        self.sb.flag("claude-delay", text="2")
+        auth.checked_at = self.clock.t - auth.PROBLEM_RECHECK_SECS
+        ap.LLM.status_at = 0
+        t0 = time.time()
+        auth.recheck()
+        self.assertLess(time.time() - t0, 1)
+        self.assertTrue(ap.LLM.checking())
+        self.sb.flag("claude-delay", False)
+        self.settle(auth)
+
+    def test_two_threads_warn_once(self):
+        # The notes' thread (check) and the main loop (recheck) share it.
+        ap = self.ap
+        auth = ap.ModelCheck()
+        ap.model_problem = lambda wait=False: (time.sleep(0.2), "the model is away")[1]
+        threads = [threading.Thread(target=auth.check, args=("m1",)) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.sb.notifications()), 1)
+        auth.clear()
+        self.assertIsNone(auth.problem)
+
+    def test_a_keychain_locked_at_startup_is_looked_at_again(self):
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("keychain-locked")                                      # just after a wake
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        self.sb.flag("token-rejected")
+        auth.check("startup")
+        self.settle(auth)
+        self.assertIsNone(auth.problem)                                      # nothing known yet
+        self.sb.flag("keychain-locked", False)                               # unlocked: no meeting on
+        self.clock.t += auth.PROBLEM_RECHECK_SECS
+        ap.LLM.token_read = 0                                                # its next read is due
+        auth.recheck()
+        self.settle(auth)
+        self.assertEqual(auth.problem, ap.LANG.t("n_claude_token_rejected"))
+
+    def test_a_locked_keychain_is_said_only_when_calls_fail(self):
+        # Claude Code's own sign-in works meanwhile: no "notes paused", no banner.
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("keychain-locked")
+        (self.sb.home / ".config" / "meeting-copilot" / "claude-token-saved").touch()     # a token was saved
+        for _ in range(ap.LLM.KEYCHAIN_TRIES):
+            ap.LLM.token_read = 0
+            ap.LLM.env(wait=True)
+        ap.LLM.complete("x", "fake")                                         # the notes come through
+        auth.check("m1")
+        self.settle(auth)
+        self.assertIsNone(auth.problem)
+        self.assertEqual(self.sb.notifications(), [])
+        self.sb.flag("auth-fails")                                           # now its sign-in lapses too
+        with self.assertRaises(ap.llm.LLMError):
+            ap.LLM.complete("x", "fake")
+        auth.check("m1")
+        self.assertEqual(auth.problem, ap.LANG.t("n_claude_keychain_locked"))   # the keychain, not the sign-in
+        if ap.LLM.probe:
+            ap.LLM.probe.join()
+
+    def test_a_new_refusal_after_a_call_worked_shows_again(self):
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("auth-fails")
+        with self.assertRaises(ap.llm.LLMError):
+            ap.LLM.complete("x", "fake")
+        auth.check("m1")
+        self.assertIsNotNone(auth.problem)
+        auth.clear()                                                         # a note came through meanwhile
+        with self.assertRaises(ap.llm.LLMError):
+            ap.LLM.complete("x", "fake")                                     # ... and the next is refused
+        auth.check("m1")                                                     # same meeting, a minute later
+        self.assertEqual(auth.problem, ap.LANG.t("n_claude_signed_out"))     # shown again at once
+        self.assertEqual(len(self.sb.notifications()), 1)                   # told once per meeting
+
+    def test_a_token_refused_at_startup_shows_once_its_check_ends(self):
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        self.sb.flag("token-rejected")
+        self.sb.flag("probe-delay", text="0.5")
+        auth.check("startup")                                                # checked in the background
+        self.assertIsNone(auth.problem)
+        auth.recheck()                                                       # still checking: nothing yet
+        self.assertIsNone(auth.problem)
+        self.settle(auth)                                                    # its verdict, no meeting needed
+        self.assertEqual(auth.problem, ap.LANG.t("n_claude_token_rejected"))
+        self.assertEqual(len(self.sb.notifications()), 1)
+        auth.recheck()
+        self.assertEqual(len(self.sb.notifications()), 1)                   # told once
+
+    def test_a_sign_in_mended_clears_on_the_next_try(self):
+        ap = self.ap
+        auth = ap.ModelCheck()
+        self.sb.flag("auth-fails")                                           # a lapsed sign-in
+        with self.assertRaises(ap.llm.LLMError):
+            ap.LLM.complete("x", "fake")
+        auth.check("m1")
+        self.assertEqual(auth.problem, ap.LANG.t("n_claude_signed_out"))
+        if ap.LLM.probe:
+            ap.LLM.probe.join()                                              # the check the warning started
+        self.sb.flag("auth-fails", False)                                    # the user signs in again
+        self.clock.t += 45
+        ap.LLM.probed[""] = time.time() - 360
+        auth.recheck()                                                       # looks again, checks in the background
+        self.settle(auth)
         self.assertIsNone(auth.problem)
         self.assertIn("ok again", self.sb.log())
 
@@ -260,6 +396,238 @@ class AnotherService(unittest.TestCase):
         self.assertEqual(ap.model_problem(), ap.LANG.t("n_llm_unknown"))
         self.assertIsNone(ap.ask_model("整理一下"))
         self.assertEqual(sb.claude_calls(), [])
+
+
+class LiveFilesKick(Base):
+    """StemKick: Minutes writes no live files until its system source delivers a frame (issue #7)."""
+
+    HEADER = b"R" * 44                                                 # a WAV header, no audio
+
+    class Proc:
+        pid = 4242
+
+        def __init__(self, code=None):
+            self.code = code
+
+        def poll(self):
+            return self.code
+
+        @property
+        def returncode(self):
+            return self.code
+
+    def setUp(self):
+        super().setUp()
+        ap = self.ap
+        self.wav, self.stem = ap.CURRENT_WAV, ap.CURRENT_WAV.with_suffix(".voice.wav")
+        self.wav.parent.mkdir(parents=True, exist_ok=True)
+        for f in (self.wav, self.stem):
+            f.unlink(missing_ok=True)
+        self.plays, self.transcribers, self.notes = [], [], []
+        self.on_start = None                                           # runs as a live transcriber is started
+        popen, notify = ap.subprocess.Popen, ap.notify
+
+        def fake_popen(args, **kw):
+            if args[0] == ap.AFPLAY:
+                self.plays.append(args)
+                return self.Proc(0)
+            if self.on_start:
+                self.on_start()
+            self.transcribers.append(self.Proc())                     # the live transcriber, running
+            return self.transcribers[-1]
+
+        ap.subprocess.Popen = fake_popen
+        ap.notify = lambda title, text, **kw: self.notes.append(text)
+        self.addCleanup(setattr, ap.subprocess, "Popen", popen)
+        self.addCleanup(setattr, ap, "notify", notify)
+        ap.MODE.now = "room"
+        self.t0 = time.time()
+
+    def run_kick(self, kick, start, stop):
+        for t in range(start, stop, 2):
+            kick.check(self.t0 + t, self.t0)
+
+    def test_empty_live_files_are_kicked_with_silence(self):
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.stem.write_bytes(self.HEADER)
+        self.wav.write_bytes(self.HEADER)
+        kick.check(t0 + 2, t0)
+        self.assertEqual(self.plays, [])                                   # a recording just begun: wait
+        kick.check(t0 + 10, t0)
+        self.assertEqual([c[0] for c in self.plays], [ap.AFPLAY])          # still empty: a second of silence
+        self.assertEqual((ap.STATE / "silence.wav").stat().st_size, 44 + 32000)
+        kick.check(t0 + 11, t0)
+        self.assertEqual(len(self.plays), 1)                               # not again at once
+        self.run_kick(kick, 12, 80)
+        self.assertEqual((len(self.plays), kick.stuck, kick.warned), (ap.StemKick.TRIES, True, True))
+        self.assertEqual(self.notes, [ap.LANG.t("n_no_live_audio_body")])  # told once
+        self.stem.write_bytes(b"R" * 4096)                                 # a video played: it flows at last
+        kick.check(t0 + 90, t0)
+        self.assertEqual((kick.stuck, kick.warned), (False, True))        # no live transcriber yet: still told
+        ap.LIVE_ASR.ensure()
+        self.assertEqual(len(self.transcribers), 1)
+        kick.check(t0 + 92, t0)
+        self.assertFalse(kick.warned)                                      # one runs: the warning is over
+        later = t0 + 1000                                                  # the next recording, its files not
+        kick.check(later + 8, later)                                       # made yet (these are the last one's)
+        self.assertEqual((len(self.plays), kick.warned), (ap.StemKick.TRIES, False))
+        ap.LIVE_ASR_ENABLED, enabled = False, ap.LIVE_ASR_ENABLED          # no live transcript wanted
+        self.addCleanup(setattr, ap, "LIVE_ASR_ENABLED", enabled)
+        self.stem.write_bytes(self.HEADER)
+        fresh = ap.StemKick()
+        self.run_kick(fresh, 4, 60)
+        self.assertEqual(len(self.plays), ap.StemKick.TRIES)               # nothing played for it
+
+    def test_a_transcriber_that_gave_up_on_the_empty_files_is_started_again(self):
+        # It exits (3) after two minutes of stems that do not grow, and was never started again for the recording.
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.stem.write_bytes(self.HEADER)
+        self.wav.write_bytes(self.HEADER)
+        ap.LIVE_ASR.ensure()
+        self.run_kick(kick, 4, 60)
+        self.assertTrue(kick.warned)
+        self.transcribers[0].code = 3                                      # gave up on the empty stems
+        self.assertFalse(ap.LIVE_ASR.healthy())
+        self.assertEqual(self.notes, [ap.LANG.t("n_no_live_audio_body")])  # said already: not a second warning
+        self.stem.write_bytes(b"R" * 4096)
+        kick.check(t0 + 130, t0)
+        self.assertTrue(kick.warned)                                       # not withdrawn before one runs again
+        self.assertFalse(ap.LIVE_ASR.healthy())
+        ap.LIVE_ASR.ensure()
+        self.assertEqual(len(self.transcribers), 2)                        # started again, same transcript
+        kick.check(t0 + 132, t0)
+        self.assertFalse(kick.warned)
+        self.assertTrue(ap.LIVE_ASR.healthy())
+        self.assertEqual(len(self.notes), 1)
+        self.transcribers[1].code = 3                                      # stems stopped much later: a real fault
+        kick.check(t0 + 400, t0)
+        ap.LIVE_ASR.ensure()
+        self.assertEqual(len(self.transcribers), 2)                        # not started again for that
+        self.assertFalse(ap.LIVE_ASR.healthy())
+        self.assertEqual(self.notes[1:], [ap.LANG.t("n_live_asr_stopped_body")])
+
+    def gave_up_and_flowing(self):
+        """A transcriber that gave up on the empty live files (exit 3), which have audio now: to be started again."""
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.stem.write_bytes(self.HEADER)
+        ap.LIVE_ASR.ensure()
+        self.run_kick(kick, 4, 60)
+        self.transcribers[0].code = 3
+        self.assertFalse(ap.LIVE_ASR.healthy())
+        self.stem.write_bytes(b"R" * 4096)
+        kick.check(t0 + 130, t0)
+        self.assertTrue(ap.LIVE_ASR.revive)
+
+    def test_healthy_meanwhile_does_not_fail_the_restarted_transcriber(self):
+        # The copilot's tick (healthy) runs on its own thread: while ensure() starts the transcriber again...
+        ap, kick = self.ap, self.ap.STEM_KICK
+        self.gave_up_and_flowing()
+        seen = []
+        self.on_start = lambda: seen.append((ap.LIVE_ASR.healthy(), ap.LIVE_ASR.failed_notified))
+        ap.LIVE_ASR.ensure()                                               # ...between its reset and the new one
+        self.assertEqual((seen, len(self.transcribers)), ([(False, False)], 2))
+        kick.check(self.t0 + 132, self.t0)
+        self.assertTrue(ap.LIVE_ASR.healthy())
+        self.assertFalse(ap.LIVE_ASR.failed_notified or kick.warned)       # the menu: not "stopped"
+        self.assertEqual(len(self.notes), 1)
+
+    def test_healthy_that_read_the_old_transcriber_leaves_the_new_ones_flag(self):
+        # healthy() read the old process (exit 3), then ensure() reset the flags before healthy() set one.
+        import threading
+        ap = self.ap
+        self.gave_up_and_flowing()
+        with ap.LIVE_ASR.lock:
+            th = threading.Thread(target=ap.LIVE_ASR.healthy)
+            th.start()
+            th.join(0.3)
+            self.assertTrue(th.is_alive())                                 # has the old one, waits for the lock
+            ap.LIVE_ASR.proc = None                                        # what ensure() does under it
+            ap.LIVE_ASR.revive = ap.LIVE_ASR.failed_notified = False
+        th.join(5)
+        self.assertFalse(ap.LIVE_ASR.failed_notified)
+
+    def test_no_live_file_at_all_is_kicked_too(self):
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        kick.check(t0 + 9, t0)
+        self.assertEqual(self.plays, [])                                   # Minutes may still be setting it up
+        kick.check(t0 + 10, t0)
+        self.assertEqual(len(self.plays), 1)                               # none made: as stuck as an empty one
+        self.run_kick(kick, 12, 80)
+        self.assertEqual((len(self.plays), kick.warned), (ap.StemKick.TRIES, True))
+        self.assertEqual(self.notes, [ap.LANG.t("n_no_live_audio_body")])
+
+    def test_another_file_of_the_same_recording_keeps_the_tries(self):
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.wav.write_bytes(self.HEADER)                                  # current.wav first, empty
+        self.run_kick(kick, 4, 16)
+        self.assertEqual(len(self.plays), 2)
+        self.stem.write_bytes(self.HEADER)                                 # then the voice stem, empty too
+        self.run_kick(kick, 16, 120)
+        self.assertEqual(len(self.plays), ap.StemKick.TRIES)
+        self.assertEqual(self.notes, [ap.LANG.t("n_no_live_audio_body")])
+
+    def test_the_kick_and_the_transcriber_check_tell_one_warning(self):
+        # LiveASR.healthy() runs on the copilot's thread: each side decides under LIVE_ASR.lock.
+        import threading
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.stem.write_bytes(self.HEADER)
+        self.run_kick(kick, 4, 35)
+        self.assertEqual((len(self.plays), kick.warned), (ap.StemKick.TRIES, False))
+        with ap.LIVE_ASR.lock:
+            th = threading.Thread(target=kick.check, args=(t0 + 36, t0))
+            th.start()
+            th.join(0.3)
+            self.assertTrue(th.is_alive())                                 # waits for healthy() to have told
+            ap.LIVE_ASR.failed_notified = True                             # a real failure, told meanwhile
+        th.join(5)
+        self.assertEqual((kick.warned, self.notes), (True, []))           # no second warning
+        self.stem.write_bytes(b"R" * 4096)
+        kick.check(t0 + 40, t0)
+        self.assertTrue(ap.LIVE_ASR.failed_notified)                       # the failure's flag is not ours to wipe
+
+    def test_a_growing_file_made_before_a_wrong_start_has_audio(self):
+        # An engine restarted mid-meeting may take its own start for the recording's: current.wav, made long
+        # before it, must not look like no file at all (kicked, and warned for the rest of the meeting).
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.wav.write_bytes(self.HEADER + b"\0" * 3200)
+        old = time.time() - 600
+        os.utime(self.wav, (old, old))
+        self.assertLess(self.wav.stat().st_birthtime, time.time() - 500)
+        for t in range(2, 80, 2):
+            with open(self.wav, "ab") as f:
+                f.write(b"\0" * 3200)                                    # Minutes goes on writing it
+            kick.check(t0 + t, t0)
+        self.assertEqual((self.plays, self.notes, kick.warned), ([], [], False))
+        self.assertIsNotNone(kick.flowing_since)
+
+    def test_the_last_recordings_file_does_not_count_as_this_ones(self):
+        # A recording started within seconds of the last one: Minutes has not written its files yet, and the last
+        # one's current.wav, big and written moments ago, stays as it is. Still kicked, and told.
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        self.wav.write_bytes(self.HEADER + b"\0" * 3200)
+        old = time.time() - 600
+        os.utime(self.wav, (old, old))
+        with open(self.wav, "ab") as f:
+            f.write(b"\0" * 3200)                                         # its last write, as it stopped
+        self.assertLess(time.time() - self.wav.stat().st_mtime, 5)
+        self.assertGreaterEqual(ap.recording_started_at(), t0 - 1)         # its start is not the last one's
+        self.run_kick(kick, 2, 80)
+        self.assertEqual((len(self.plays), kick.warned), (ap.StemKick.TRIES, True))
+        self.assertEqual(self.notes, [ap.LANG.t("n_no_live_audio_body")])
+
+    def test_a_call_is_kicked_only_after_a_longer_wait(self):
+        # Playing wakes the default output: Bluetooth headphones can switch to the Mac as a call starts.
+        ap, t0, kick = self.ap, self.t0, self.ap.STEM_KICK
+        ap.MODE.now = "call"
+        self.stem.write_bytes(self.HEADER)
+        self.run_kick(kick, 4, 30)
+        self.assertEqual(self.plays, [])
+        kick.check(t0 + 30, t0)
+        self.assertEqual(len(self.plays), 1)
+        ap.MODE.now = "room"                                               # a room now (the user chose it)
+        kick2 = ap.StemKick()
+        kick2.check(t0 + 4, t0)
+        self.assertEqual(len(self.plays), 2)
 
 
 class LiveASRController(Base):
@@ -631,6 +999,18 @@ class ScreenCapture(Base):
         self.assertTrue(any(n == "frames-to-video" for n, a in self.sb.calls()), self.sb.calls())
         self.assertIn("display-1", notes.read_text())                        # the link was appended
 
+    def test_a_new_session_makes_the_last_one_s_video(self):
+        # Eighth review: switching sessions (Minutes made its files anew) left the last session's frames without one.
+        cap = self.ap.ScreenCap()
+        made = []
+        cap.make_video = lambda notes: made.append((cap.session, notes))
+        cap.ensure("rec-1")
+        cap.ensure("rec-1")
+        self.assertEqual(made, [])
+        notes = self.sb.meetings / "n.md"
+        cap.ensure("rec-2", notes)
+        self.assertEqual(made, [("rec-1", notes)])
+
     def test_a_new_session_waits_for_the_old_job_and_retries(self):
         # A recording restarted within a call lost its screen capture: launchd refused the new job while it
         # still held the old one, and the bootstrap was never tried again.
@@ -722,6 +1102,22 @@ class CopilotNotes(Base):
         self.assertIn("留在舊筆記", first.read_text())                        # flushed into the old meeting
         self.assertEqual(cp.pending_lines, [])
         self.assertNotEqual(cp.notes, first)
+
+    def test_lines_held_for_a_streaming_answer_go_into_the_meeting_that_ended(self):
+        cp = self.copilot()
+        cp.reset("rec-7", "a")
+        first = cp.notes
+        cp.stream_lock.acquire()                                             # an answer is streaming
+        cp.pending_lines.append("12:00:00 其他人 A｜最後一句還沒寫進去\n")
+        writer = cp.close()                                                  # the meeting ends meanwhile
+        self.assertIsNone(cp.notes)                                          # at once: the main loop goes on
+        self.assertNotIn("最後一句", first.read_text())                       # not into the middle of the answer
+        cp.stream_lock.release()                                             # the answer is done
+        writer.join(5)
+        self.assertIn("最後一句還沒寫進去", first.read_text())
+        cp.reset("rec-8", "b")
+        self.assertNotIn("最後一句", cp.notes.read_text())                     # not the next meeting's
+        self.assertIsNone(self.copilot().close())                            # nothing held: nothing to write
 
     def test_session_is_restored_after_a_restart(self):
         cp = self.copilot()
@@ -1203,7 +1599,7 @@ class MeetingRecordFromOurTranscript(Base):
         self.assertIsNone(record.proc)
         self.assertIn(["resummarize", str(ours), "--apply"], [a for _, a in self.sb.calls("minutes")])
         self.assertIn("whisper", other.read_text())
-        self.assertEqual(ap.MeetingRecord().done, {ours.name, other.name})    # remembered across restarts
+        self.assertEqual(set(ap.MeetingRecord().done), {ours.name, other.name})    # remembered across restarts
 
     def test_a_fill_is_stopped_when_a_recording_begins(self):
         ap = self.ap
@@ -1394,7 +1790,7 @@ class MeetingRecordFromOurTranscript(Base):
         self.assertEqual(ap.MeetingRecord.meeting_of(one), one)
         record.proc.wait(10)
         self.assertIn(["resummarize", str(one), "--apply"], [a for _, a in self.sb.calls("minutes")])
-        self.assertTrue({one.name, two.name} <= ap.MeetingRecord().done)
+        self.assertTrue({one.name, two.name} <= set(ap.MeetingRecord().done))
 
     def test_a_part_whose_file_never_comes_is_given_up_on(self):
         ap = self.ap
@@ -1619,6 +2015,254 @@ class RecordOutcomesAtTheEnd(Base):
         self.assertEqual(self.missing_notes(), [])
         self.assertIn("Weekly", self.out.problem())                      # still shown
         self.ap.MINUTES_JOBS.problem = None
+
+    def test_a_recording_that_went_on_after_all_is_withdrawn(self):
+        now = self.clock.time()
+        self.out.add(now - 600, now - 300, "Earlier")
+        self.out.add(now - 200, now, "Weekly")                           # Minutes' status was off for a while
+        self.out.withdraw(now - 200, now)
+        self.assertEqual([m["title"] for m in self.ap.RecordOutcomes().waiting], ["Earlier"])
+
+    def test_the_closest_meeting_file_is_the_recording_s_own(self):
+        # Two files within MATCH_SECS of the start (a recording right after a short one): the closer start is its own,
+        # whatever order the folder lists them in.
+        now = self.clock.time()
+        near, far = self.sb.meetings / "near.md", self.sb.meetings / "far.md"
+        self.ap.scan_meeting_files = lambda: [(now - 600 + 20, far), (now - 600 + 1, near)]
+        self.assertEqual(self.out.find(now - 600), near)
+        self.assertIsNone(self.out.find(now - 6000))
+
+    def test_a_file_that_turned_up_since_the_last_scan_is_not_reported_missing(self):
+        # The meeting-done notice read the folder a moment before the file came: the outcome check reads it again.
+        self.out.CHECK_SECS = 30
+        now = self.clock.time()
+        self.out.add(now - 600, now - 200, "Weekly")                     # past WAIT_SECS already
+        self.assertIsNone(self.out.find(now - 600))                      # main()'s lookup: no file yet
+        self.clock.sleep(5)
+        self.meeting_file(now - 600)
+        self.out.poll(False, False)
+        self.assertEqual(self.missing_notes(), [])
+        self.assertIsNone(self.out.problem())
+        self.assertEqual(self.out.waiting, [])
+
+
+class RecordingIdentity(Base):
+    """What tells Minutes' recording now from the one seen before (G-04)."""
+
+    def test_minutes_start_decides_and_the_pid_is_a_hint(self):
+        match = self.ap.recording_match
+        old = {"start": 1000.0, "pid": 1, "longest": 600}
+        self.assertTrue(match(old, 1002.0, 2))                                   # jitter; recorder started again
+        self.assertFalse(match(old, 1600.0, 2))                                  # a new start and a new pid
+        self.assertTrue(match(old, 1600.0, 1))                                   # same pid, no gap: counted anew
+        self.assertTrue(match(old, 990.0, None))
+        self.assertTrue(match(old, 1600.0, 1, gap=True))                         # same pid after a gap: anew
+        self.assertTrue(match(old, 990.0, 1, gap=True))
+        self.assertFalse(match(old, 1600.0, None, gap=True))                     # a gap and no pid to tell
+        young = {"start": 1000.0, "pid": 1, "longest": 3}
+        self.assertTrue(match(young, 1012.0, None, gap=True))                    # counted from its first frame
+        self.assertFalse(match(young, 1012.0, 2, gap=True))                      # ...not with another recorder
+        self.assertFalse(match(young, 990.0, None, gap=True))
+        self.assertTrue(match({"pid": 1}, None, 1, gap=True))                    # no start known: the pid
+        self.assertFalse(match({"pid": 1}, None, 2, gap=True))
+        self.assertIsNone(match({"pid": 1}, None, 2))                            # ...a new pid alone: can't tell
+        self.assertIsNone(match({}, 1000.0, 1))                                  # nothing known: can't tell
+        self.assertTrue(match(old, 1008.0, None, slack=6.0, gap=True))           # a slow status call: its slack
+        self.assertFalse(match(old, 1008.0, None, gap=True))
+
+    def test_after_a_gap_a_later_start_is_the_same_recording_only_where_it_can_be(self):
+        match = self.ap.recording_match
+        young = {"start": 1000.0, "pid": 1, "longest": 3}
+        self.assertTrue(match(young, 1000.0 + self.ap.EARLY_SECS, None, gap=True))    # counted from its first frame
+        self.assertFalse(match(young, 1100.0, None, gap=True))                   # too late for that: another one
+        old = {"start": 1000.0, "pid": 1, "longest": 600}
+        self.assertTrue(match(old, 1590.0, 1, gap=True))                         # same recorder, counted anew
+        self.assertFalse(match(old, 1700.0, 1, gap=True))                        # began after it was last seen
+        self.assertTrue(match(old, 1700.0, 1))                                   # ...no gap: counted anew
+
+    def test_minutes_start_comes_from_its_duration_when_the_status_returned(self):
+        start = self.ap.minutes_start
+        self.assertEqual(start({"recording": True, "duration_secs": 30.5}, 1000.0), (969.5, 0.0))
+        # Asked at 1000, answered at 1007 (a slow Minutes): counted from the answer, off by up to 7 s.
+        slow = {"recording": True, "duration_secs": 30.5, "_asked_at": 1000.0, "_read_at": 1007.0}
+        self.assertEqual(start(slow, 990.0), (976.5, 7.0))
+        self.assertEqual(start({"recording": True, "duration_secs": None}, 1000.0), (None, 0.0))
+        self.assertEqual(start({"recording": False, "duration_secs": 3}, 1000.0), (None, 0.0))
+
+
+class RecordingTrackerRules(Base):
+    """RecordingTracker on its own: Minutes' status, look after look (G-04)."""
+
+    def setUp(self):
+        super().setUp()
+        self.t = self.ap.RecordingTracker()
+
+    @staticmethod
+    def st(start=None, now=0.0, pid=4242):
+        if start is None:
+            return {"recording": False, "pid": None, "duration_secs": None}
+        return {"recording": True, "pid": pid, "duration_secs": now - start}
+
+    def ours_for_a_while(self, start=100.0, until=200.0):
+        self.t.started(start)
+        for now in range(int(start) + 2, int(until), 2):
+            self.assertEqual(self.t.look(self.st(start, now), now).state, "ours")
+
+    def test_a_flap_is_unknown_and_three_looks_end_it(self):
+        self.ours_for_a_while()
+        for now in (202, 204):
+            seen = self.t.look(self.st(), now)
+            self.assertEqual((seen.state, seen.flap), ("unknown", True))
+        self.assertEqual(self.t.look(self.st(100.0, 206), 206).state, "ours")    # back: nothing ended
+        for now in (208, 210):
+            self.t.look(self.st(), now)
+        seen = self.t.look(self.st(), 212)
+        self.assertEqual((seen.state, seen.ended, seen.followed), ("none", "ours", True))
+
+    def test_the_same_start_after_a_gap_is_taken_back_even_with_a_new_recorder(self):
+        self.ours_for_a_while()
+        for now in (202, 204, 206):
+            self.t.look(self.st(), now)
+        self.t.keep({"title": "Zoom"}, 206)
+        seen = self.t.look(self.st(100.0, 230, pid=7777), 230)
+        self.assertEqual((seen.state, seen.back), ("ours", {"title": "Zoom"}))
+        self.assertEqual(self.t.id["pid"], 7777)
+
+    def test_a_new_start_after_a_gap_is_another_recording(self):
+        self.ours_for_a_while()
+        for now in (202, 204, 206):
+            self.t.look(self.st(), now)
+        self.t.keep({"title": "Zoom"}, 206)
+        seen = self.t.look(self.st(228.0, 230, pid=9000), 230)
+        self.assertEqual((seen.state, seen.new, seen.finalize, seen.start), ("foreign", True, True, 228.0))
+        self.assertIsNone(self.t.gone)
+
+    def test_a_start_that_jumps_is_another_recording_only_on_evidence(self):
+        self.t.started(100.0)
+        self.t.look(self.st(100.0, 102), 102)
+        self.assertEqual(self.t.look(self.st(112.0, 120), 120).state, "ours")     # counted from its first frame
+        self.assertEqual(self.t.id["start"], 112.0)
+        self.assertEqual(self.t.look(self.st(112.0, 150), 150).state, "ours")
+        self.assertEqual(self.t.look(self.st(135.0, 160), 160).state, "ours")     # the same pid, no gap: anew
+        self.assertEqual(self.t.id["start"], 135.0)
+        seen = self.t.look(self.st(170.0, 180, pid=9000), 180)                    # a new pid too: a restart
+        self.assertEqual((seen.ended, seen.replaced, seen.state, seen.new), ("ours", True, "foreign", True))
+
+    def test_after_a_flap_a_new_start_is_another_recording_only_with_a_new_pid(self):
+        self.ours_for_a_while()
+        self.assertTrue(self.t.look(self.st(), 202).flap)
+        seen = self.t.look(self.st(160.0, 204), 204)                              # the Mac asleep, a device: anew
+        self.assertEqual((seen.ended, seen.state), (None, "ours"))
+        self.assertEqual(self.t.id["start"], 160.0)
+        self.assertTrue(self.t.look(self.st(), 206).flap)
+        seen = self.t.look(self.st(205.0, 208, pid=9000), 208)                    # stopped and started again
+        self.assertEqual((seen.ended, seen.state), ("ours", "foreign"))
+
+    def test_a_recording_seen_in_the_grace_window_is_followed(self):
+        self.t.started(100.0)
+        self.assertEqual(self.t.look(self.st(), 102).state, "ours")              # status lags: no stop
+        seen = self.t.look(self.st(100.5, 104), 104)
+        self.assertTrue(seen.first_start)
+        for now in (120, 122):
+            self.t.look(self.st(), now)
+        seen = self.t.look(self.st(), 124)
+        self.assertEqual((seen.ended, seen.followed), ("ours", True))
+
+    def test_a_recording_reported_from_before_our_start_is_not_learnt(self):
+        self.t.started(100.0)
+        self.t.look(self.st(40.0, 102), 102)                                      # the one before, still reported
+        self.assertNotIn("start", self.t.id)
+
+    def test_the_auto_flag_s_recording_never_seen_ends_unseen(self):
+        t = self.ap.RecordingTracker(ours=True)
+        for now in (2, 4):
+            self.assertEqual(t.look(self.st(), now).state, "unknown")
+        seen = t.look(self.st(), 6)
+        self.assertEqual((seen.ended, seen.followed), ("ours", False))
+
+    def test_a_stop_pressed_in_a_gap_is_dropped_with_the_window(self):
+        self.ours_for_a_while()
+        for now in (202, 204, 206):
+            self.t.look(self.st(), now)
+        self.t.keep({"title": "Zoom"}, 206)
+        self.assertTrue(self.t.want_stop())
+        seen = self.t.look(self.st(), 206 + self.ap.TAKE_BACK_SECS + 2)           # the window is over
+        self.assertIsNone(self.t.gone)
+        self.assertEqual(seen.stop_dropped, "Zoom")                               # told: nothing was stopped
+        seen = self.t.look(self.st(100.0, 400), 400)
+        self.assertEqual((seen.state, seen.stop), ("foreign", False))            # never a later recording
+
+    def gone_for_a_while(self):
+        self.ours_for_a_while()
+        for now in (202, 204, 206):
+            self.t.look(self.st(), now)
+        self.t.keep({"title": "Zoom"}, 206)
+
+    def test_a_new_recording_over_ours_waits_for_minutes_to_say_not_recording_a_few_times(self):
+        self.gone_for_a_while()
+        self.assertFalse(self.t.quiet_since_gone())
+        self.t.look(self.st(), 208)
+        self.assertFalse(self.t.quiet_since_gone({"recording": False}))          # two in a row: may be a flap
+        self.assertTrue(self.t.quiet_since_gone({"recording": False}))           # three
+        self.t.look({}, 210)                                                     # no answer: start again
+        self.assertFalse(self.t.quiet_since_gone())
+        for now in (212, 214):
+            self.t.look(self.st(), now)
+        self.assertFalse(self.t.quiet_since_gone({"recording": True, "pid": 1, "duration_secs": 9}))
+        self.assertFalse(self.t.quiet_since_gone({}))
+        self.assertTrue(self.ap.RecordingTracker().quiet_since_gone({"recording": True}))   # nothing kept
+
+    def test_a_stop_pressed_in_a_gap_and_another_recording_is_told_not_carried_out(self):
+        self.gone_for_a_while()
+        self.assertTrue(self.t.want_stop())
+        seen = self.t.look(self.st(228.0, 230, pid=9000), 230)                    # another recording
+        self.assertEqual((seen.state, seen.stop, seen.stop_dropped), ("foreign", False, "Zoom"))
+
+    def test_a_stop_pressed_in_a_gap_and_a_recording_of_ours_started_is_told_not_carried_out(self):
+        self.gone_for_a_while()
+        self.assertTrue(self.t.want_stop())
+        self.assertEqual(self.t.started(230), "Zoom")
+        self.gone_for_a_while()
+        self.assertIsNone(self.t.started(400))                                   # no stop pressed: nothing to tell
+
+    def test_the_recording_s_first_start_is_kept_when_counted_anew(self):
+        self.t.started(100.0)
+        self.t.look(self.st(100.0, 102), 102)
+        self.t.look(self.st(100.0, 150), 150)
+        self.t.look(self.st(130.0, 160), 160)                                     # counted anew (the Mac asleep)
+        self.assertEqual((self.t.id["start"], self.t.id["first_start"]), (130.0, 100.0))
+        for now in (162, 164):
+            self.t.look(self.st(), now)
+        seen = self.t.look(self.st(), 166)
+        self.assertEqual((seen.ended, seen.ended_start), ("ours", 100.0))        # its meeting file's start
+
+    def test_a_recording_kept_before_it_was_known_is_taken_back_by_when_we_started_it(self):
+        for began, state in ((100.5, "ours"), (125.0, "ours"), (50.0, "foreign"), (140.0, "foreign")):
+            self.t = self.ap.RecordingTracker()
+            self.t.started(100.0)
+            for now in (116, 118, 120):                                         # status lagged past the grace
+                self.t.look(self.st(), now)
+            self.t.keep({"title": "Zoom"}, 120)
+            self.assertEqual(self.t.gone["id"], {})
+            seen = self.t.look(self.st(began, 125), 125)
+            self.assertEqual(seen.state, state, began)            # one from before ours, or the user's since: not it
+        self.t = self.ap.RecordingTracker()
+        self.t.started(100.0)
+        for now in (116, 118, 120):
+            self.t.look(self.st(), now)
+        self.t.keep({"title": "Zoom"}, 120)
+        seen = self.t.look({"recording": True, "pid": 7, "duration_secs": None}, 125)
+        self.assertEqual(seen.state, "foreign")                                  # no start to tell by: not it
+
+    def test_the_window_running_out_is_told(self):
+        self.gone_for_a_while()
+        self.assertFalse(self.t.look(self.st(), 208).expired)
+        seen = self.t.look(self.st(300.0, 206 + self.ap.TAKE_BACK_SECS), 206 + self.ap.TAKE_BACK_SECS)
+        self.assertEqual((seen.expired, seen.state, seen.finalize), (True, "foreign", False))
+
+    def test_minutes_start_of_a_recording_started_there(self):
+        seen = self.t.look(self.st(55.0, 100), 100)
+        self.assertEqual((seen.state, seen.new, seen.start), ("foreign", True, 55.0))
 
 
 

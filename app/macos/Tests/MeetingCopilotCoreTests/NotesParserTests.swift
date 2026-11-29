@@ -146,17 +146,61 @@ final class NotesParserTests: XCTestCase {
         XCTAssertEqual(twice.map(\.block), [.item("same"), .item("same"), .item("same")])
     }
 
-    func testIdsArePositionsAndStableWhenALineIsAppended() throws {
+    func testIdsAreFileLinesAndStableWhenALineIsAppended() throws {
         for name in ["notes-zh.md", "notes-en.md"] {
             let text = try Fixtures.text(name)
             let before = NotesParser.parse(text)
-            XCTAssertEqual(before.map(\.id), Array(0..<before.count), name)
+            XCTAssertEqual(Set(before.map(\.id)).count, before.count, name)             // unique
+            XCTAssertEqual(before.map(\.id), before.map(\.id).sorted(), name)           // in file order
+            XCTAssertEqual(before.first?.id, 0, name)                                    // the title's line
             let after = NotesParser.parse(text + "10:06:00 Me｜one more line\n")
             XCTAssertEqual(after.count, before.count + 1, name)
             XCTAssertEqual(Array(after.prefix(before.count)), before, name)
-            XCTAssertEqual(after.last?.id, before.count, name)
+            XCTAssertEqual(after.last?.id, text.components(separatedBy: "\n").count - 1, name)   // its file line
             XCTAssertEqual(after.last?.block, .transcript(time: "10:06:00", speaker: "Me", text: "one more line"), name)
         }
+    }
+
+    func testALongMeetingsSubtitlesAllLandUnderTheirLines() {
+        // 2000 lines; 1500 of them get a subtitle a few lines later (some before their line, as when an answer
+        // held the line back). Every subtitle ends up right under its own line.
+        func time(_ i: Int) -> String { String(format: "%02d:%02d:%02d", 10 + i / 3600, i / 60 % 60, i % 60) }
+        var lines: [String] = []
+        var pending: [(at: Int, text: String)] = []
+        for i in 0..<2000 {
+            let said = "line \(i) said in English"
+            let sub = "\(time(i)) Other A｜↳ 第 \(i) 句 <!--#\(Bilingual.lineID(said))-->"
+            if i % 4 == 3 {
+                lines.append("\(time(i)) Other A｜\(said)")
+                continue                                                // not translated
+            }
+            if i % 50 == 0 { lines.append(sub) }                       // written before its line
+            lines.append("\(time(i)) Other A｜\(said)")
+            if i % 50 != 0 { pending.append((i + 3, sub)) }
+            while let p = pending.first, p.at <= i { lines.append(p.text); pending.removeFirst() }
+        }
+        lines += pending.map(\.text)
+        let entries = NotesParser.parse(lines.joined(separator: "\n"))
+        XCTAssertEqual(entries.count, 3500)
+        XCTAssertEqual(Set(entries.map(\.id)).count, 3500)
+        for (n, e) in entries.enumerated() {
+            guard case .translation(let t, _, let text) = e.block else { continue }
+            guard case .transcript(let t2, _, let said) = entries[n - 1].block else { return XCTFail("\(n): \(text)") }
+            XCTAssertEqual(t, t2)
+            XCTAssertEqual(said, "line \(text.split(separator: " ")[1]) said in English")
+        }
+    }
+
+    func testASubtitleForAnEarlierLineLeavesTheOtherIdsAlone() {
+        // SwiftUI keeps rows (and a selection, and the scroll position) by id: a subtitle placed above later rows
+        // must not renumber them.
+        let id = Bilingual.lineID("Can we ship it on Tuesday?")
+        let text = "10:00:03 Other A｜Can we ship it on Tuesday?\n10:00:05 Me｜我看一下\n10:00:06 Other B｜OK\n"
+        let before = NotesParser.parse(text)
+        let after = NotesParser.parse(text + "10:00:03 Other A｜↳ 我們可以週二出貨嗎？ <!--#\(id)-->\n")
+        XCTAssertEqual(after.map(\.block)[1], .translation(time: "10:00:03", speaker: "Other A", text: "我們可以週二出貨嗎？"))
+        XCTAssertEqual(after.filter { if case .translation = $0.block { return false } else { return true } }, before)
+        XCTAssertEqual(after[1].id, 3)                                                   // its own file line
     }
 
     // MARK: small cases
@@ -184,6 +228,168 @@ final class NotesParserTests: XCTestCase {
         for b: NoteBlock in [.title(""), .time(""), .answer(heading: "", body: ""), .item(""), .summary(""), .info("")] {
             XCTAssertTrue(b.isHighlight, "\(b)")
         }
+    }
+
+    // MARK: two languages ([bilingual])
+
+    func testASubtitleGoesUnderItsLineWhateverCameInBetween() {
+        let notes = """
+        10:00:03 其他人 A｜Can we ship it on Tuesday?
+        10:00:05 我｜我看一下
+        10:00:06 其他人 A｜The tests are green.
+        10:00:03 其他人 A｜↳ 我們可以週二出貨嗎？
+        10:00:06 其他人 A｜↳ 測試都通過了。
+        """
+        XCTAssertEqual(NotesParser.parse(notes).map(\.block), [
+            .transcript(time: "10:00:03", speaker: "其他人 A", text: "Can we ship it on Tuesday?"),
+            .translation(time: "10:00:03", speaker: "其他人 A", text: "我們可以週二出貨嗎？"),
+            .transcript(time: "10:00:05", speaker: "我", text: "我看一下"),
+            .transcript(time: "10:00:06", speaker: "其他人 A", text: "The tests are green."),
+            .translation(time: "10:00:06", speaker: "其他人 A", text: "測試都通過了。"),
+        ])
+    }
+
+    func testASubtitleWrittenBeforeItsLineWaitsForIt() {
+        // The line was held back while an answer streamed; its subtitle was written first.
+        let notes = "10:00:03 Other A｜↳ 先到的翻譯\n10:00:02 Me｜ok then\n10:00:03 Other A｜It came late"
+        XCTAssertEqual(NotesParser.parse(notes).map(\.block), [
+            .transcript(time: "10:00:02", speaker: "Me", text: "ok then"),
+            .transcript(time: "10:00:03", speaker: "Other A", text: "It came late"),
+            .translation(time: "10:00:03", speaker: "Other A", text: "先到的翻譯"),
+        ])
+        XCTAssertFalse(NoteBlock.translation(time: "", speaker: "", text: "").isHighlight)
+    }
+
+    func testItemsExplanationsAndTheSummaryInTwoLanguages() {
+        let notes = """
+        ## 10:05
+
+        **摘要**：確認週二上線。
+        ↳ Confirmed the Tuesday launch.
+        - 📌 決策：週二上線
+          ↳ Launch on Tuesday
+        - 💡 **SLA**
+          服務水準協議。
+          ↳ Service level agreement.
+        """
+        let blocks = NotesParser.parse(notes).map(\.block)
+        XCTAssertEqual(blocks, [
+            .time("10:05"),
+            .summary("確認週二上線。\n↳ Confirmed the Tuesday launch."),
+            .item("📌 決策：週二上線\n↳ Launch on Tuesday"),
+            .item("💡 **SLA**\n服務水準協議。\n↳ Service level agreement."),
+        ])
+        XCTAssertEqual(Bilingual.split("📌 決策：週二上線\n↳ Launch on Tuesday").main, "📌 決策：週二上線")
+        XCTAssertEqual(Bilingual.split("📌 決策：週二上線\n↳ Launch on Tuesday").second, "Launch on Tuesday")
+        XCTAssertEqual(Bilingual.split("💡 **SLA**\n服務水準協議。\n↳ Service level agreement.").main, "💡 **SLA**\n服務水準協議。")
+        XCTAssertNil(Bilingual.split("📌 決策：週二上線").second)
+        // A check's note added under the second-language line stays with the text: folding translations keeps it.
+        let checked = Bilingual.split("💡 **SLA**\n服務水準協議。\n↳ Service level agreement.\n🔎 查證補充：合約寫的是 99.95%")
+        XCTAssertEqual(checked.second, "Service level agreement.")
+        XCTAssertEqual(checked.main, "💡 **SLA**\n服務水準協議。\n🔎 查證補充：合約寫的是 99.95%")
+    }
+
+    func testAnAnswerToReadOutAndItsGloss() {
+        let blocks = NotesParser.parse("### 💡 週二能上線嗎 ⇄\nYes, we can ship on Tuesday.\nThe tests are green.\n> 可以，週二能上線。\n> 測試都通過了。\n")
+            .map(\.block)
+        guard case .answer(let heading, let body)? = blocks.first else { return XCTFail("\(blocks)") }
+        XCTAssertEqual(Bilingual.heading(heading).text, "💡 週二能上線嗎")
+        XCTAssertTrue(Bilingual.heading(heading).twoLanguages)
+        let parts = Bilingual.gloss(body)
+        XCTAssertEqual(parts.readOut, "Yes, we can ship on Tuesday.\nThe tests are green.")
+        XCTAssertEqual(parts.gloss, "可以，週二能上線。\n測試都通過了。")
+        XCTAssertNil(parts.note)
+        XCTAssertNil(Bilingual.gloss("Yes.\n> 可以。\nAnd one more thing.").gloss)     // not at the end
+        // Spanish read out, French gloss: Latin under Latin is split by the mark, not by the writing.
+        XCTAssertEqual(Bilingual.gloss("Sí, podemos lanzarlo el martes.\n> Oui, on peut le livrer mardi.").gloss,
+                       "Oui, on peut le livrer mardi.")
+        // A one-language answer has no mark: a line it quotes stays where it is.
+        XCTAssertFalse(Bilingual.heading("💡 回應時間要多少").twoLanguages)
+        XCTAssertEqual(Bilingual.heading("💡 回應時間要多少").text, "💡 回應時間要多少")
+    }
+
+    func testTheLanguageSettingsAreReadAsTheEngineReadsThem() {
+        XCTAssertEqual(Bilingual.meetingLanguage(" EN "), "en")
+        XCTAssertEqual(Bilingual.meetingLanguage("Mixed"), "mixed")
+        XCTAssertEqual(Bilingual.meetingLanguage("klingon"), "auto")
+        XCTAssertEqual(Bilingual.meetingLanguage(""), "auto")
+        let offered = ["en", "zh-TW", "zh-CN"]
+        XCTAssertEqual(Bilingual.secondLanguage("zh-tw", offered: offered), "zh-TW")
+        XCTAssertEqual(Bilingual.secondLanguage(" zh_CN ", offered: offered), "zh-CN")
+        XCTAssertEqual(Bilingual.secondLanguage("AUTO", offered: offered), "auto")
+        XCTAssertEqual(Bilingual.secondLanguage("", offered: offered), "auto")
+        XCTAssertEqual(Bilingual.secondLanguage("pt-BR", offered: offered), "auto")      // Chinese and English only
+        XCTAssertEqual(Bilingual.secondLanguage("ja", offered: offered), "auto")
+        // The user's own language is not offered (the engine takes it as auto), and reads as auto.
+        XCTAssertEqual(Bilingual.secondLanguages(forFamily: "zh"), ["en", "zh-CN"])
+        XCTAssertEqual(Bilingual.secondLanguages(forFamily: "zh-hans"), ["en", "zh-TW"])
+        XCTAssertEqual(Bilingual.secondLanguages(forFamily: "en"), ["zh-TW", "zh-CN"])
+        XCTAssertEqual(Bilingual.secondLanguage("zh-TW", offered: Bilingual.secondLanguages(forFamily: "zh")), "auto")
+    }
+
+    func testTheChecksNoteUnderAnAnswerKeepsItsGloss() {
+        // No transcript line came in between, so the web check's note was written into the answer.
+        let notes = "### 💡 SLA 是多少 ⇄\nIt is 99.9 percent.\n> 是 99.9%。\n  🔎 查證補充（SLA 是多少）：合約寫的是 99.95%\n"
+        guard case .answer(_, let body)? = NotesParser.parse(notes).map(\.block).first else { return XCTFail() }
+        let parts = Bilingual.gloss(body)
+        XCTAssertEqual(parts.readOut, "It is 99.9 percent.")
+        XCTAssertEqual(parts.gloss, "是 99.9%。")
+        XCTAssertEqual(parts.note, "🔎 查證補充（SLA 是多少）：合約寫的是 99.95%")
+        // A check that wrote several lines, and a gloss written ">text" with a bare ">" between its lines.
+        let more = Bilingual.gloss("It is 99.9 percent.\n>是 99.9%。\n>\n> 每月計。\n  🔎 查證補充（SLA）：合約寫的是 99.95%\n另見附錄 B。\n")
+        XCTAssertEqual(more.readOut, "It is 99.9 percent.")
+        XCTAssertEqual(more.gloss, "是 99.9%。\n每月計。")
+        XCTAssertEqual(more.note, "🔎 查證補充（SLA）：合約寫的是 99.95%\n另見附錄 B。")
+    }
+
+    func testASubtitleGoesUnderTheLineItWasWrittenFor() {
+        // One speaker, one second, three lines; only two were translated (the middle one is already Chinese).
+        // The engine's id names the line: the lines in between never take a subtitle meant for another.
+        let can = Bilingual.lineID("Can we"), ship = Bilingual.lineID("ship it Tuesday")
+        let notes = """
+        10:00:03 Other A｜Can we
+        10:00:03 Other A｜對
+        10:00:03 Other A｜ship it Tuesday
+        10:00:03 Other A｜↳ 週二出貨嗎 <!--#\(ship)-->
+        10:00:04 Other A｜↳ 晚到的行的翻譯 <!--#\(Bilingual.lineID("late line"))-->
+        10:00:03 Other A｜↳ [#\(can)] 我們可以
+        10:00:04 Other A｜earlier line
+        10:00:04 Other A｜late line
+        """
+        XCTAssertEqual(NotesParser.parse(notes).map(\.block), [
+            .transcript(time: "10:00:03", speaker: "Other A", text: "Can we"),
+            .translation(time: "10:00:03", speaker: "Other A", text: "我們可以"),
+            .transcript(time: "10:00:03", speaker: "Other A", text: "對"),
+            .transcript(time: "10:00:03", speaker: "Other A", text: "ship it Tuesday"),
+            .translation(time: "10:00:03", speaker: "Other A", text: "週二出貨嗎"),
+            .transcript(time: "10:00:04", speaker: "Other A", text: "earlier line"),
+            .transcript(time: "10:00:04", speaker: "Other A", text: "late line"),
+            .translation(time: "10:00:04", speaker: "Other A", text: "晚到的行的翻譯"),
+        ])
+        // The same id as the engine's realtime.line_id (FNV-1a 32 of the trimmed text).
+        XCTAssertEqual(Bilingual.lineID(""), "811c9dc5")
+        XCTAssertEqual(Bilingual.lineID(" a "), "e40c292c")
+        XCTAssertEqual(Bilingual.lineID("\u{3000}a\t\u{00A0}"), "e40c292c")       // as realtime.LINE_SPACE
+        XCTAssertEqual(Bilingual.lineID("\u{1C}a"), "68a8bd8e")                  // the same in test_realtime
+        XCTAssertEqual(Bilingual.lineID("\u{2000}\u{2009}\u{200A}\u{202F}\u{205F}\u{1680}a\u{3000}\u{00A0}\u{2028}"),
+                       "e40c292c")                                               // every Unicode space, as there
+        // A line ending in such a space: the whole-line trim and the id agree with the engine's.
+        let said = "Can we ship it\u{2009}"
+        let spaced = "10:00:03 Other A｜\(said)\n10:00:03 Other A｜↳ 可以出貨嗎 <!--#\(Bilingual.lineID(said))-->"
+        XCTAssertEqual(NotesParser.parse(spaced).map(\.block)[1],
+                       .translation(time: "10:00:03", speaker: "Other A", text: "可以出貨嗎"))
+    }
+
+    func testASubtitleWhoseIdNoLineHasGoesUnderTheLatestLineOfItsTimeAndSpeaker() {
+        // The line's text was written otherwise than the engine hashed it: the subtitle is never lost.
+        let notes = "10:00:03 Other A｜Can we ship it\n10:00:03 Other A｜↳ 我們可以出貨嗎 <!--#00000000-->\n" +
+            "10:00:09 Other B｜↳ 沒有這一行 <!--#11111111-->\n10:00:04 Me｜ok"
+        XCTAssertEqual(NotesParser.parse(notes).map(\.block), [
+            .transcript(time: "10:00:03", speaker: "Other A", text: "Can we ship it"),
+            .translation(time: "10:00:03", speaker: "Other A", text: "我們可以出貨嗎"),
+            .transcript(time: "10:00:04", speaker: "Me", text: "ok"),
+            .translation(time: "10:00:09", speaker: "Other B", text: "沒有這一行"),     // no line at all: at the end
+        ])
     }
 
     func testSimplifiedNotesAreReadToo() {

@@ -46,6 +46,24 @@ class FakeVAD:
         return None
 
 
+class ScriptedVAD:
+    """A VADIterator stand-in giving the events of `script` ({chunk index: "start" | "end" | ("end", chunk where the
+    speech stopped)})."""
+
+    def __init__(self, script):
+        self.script, self.n = script, -1
+
+    def __call__(self, chunk):
+        self.n += 1
+        kind = self.script.get(self.n)
+        if isinstance(kind, tuple):
+            return {kind[0]: kind[1] * 512}
+        return {kind: self.n * 512} if kind else None
+
+
+DEFAULT_END_SILENCE_MS, DEFAULT_JOIN = 500, (2.0, 1.5)     # chosen by app/eval/segment_eval.py (asr.END_SILENCE_MS)
+
+
 class TrackFollowing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,9 +75,227 @@ class TrackFollowing(unittest.TestCase):
     def tearDownClass(cls):
         cls.sb.cleanup()
 
-    def follower(self, path, vad=None):
+    def follower(self, path, vad=None, **cutting):
         q = queue.Queue()
-        return self.lt.TrackFollower(str(path), "我", vad or FakeVAD(), q), q
+        cutting.setdefault("join_secs", 0)                    # short lines go out at once unless a test joins them
+        return self.lt.TrackFollower(str(path), "我", vad or FakeVAD(), q, **cutting), q
+
+    def segments(self, q):
+        """(speaker, start, end, audio) of each segment out, in order (parts: see items)."""
+        return [item[:4] for item in self.items(q)]
+
+    def items(self, q):
+        out = []
+        while not q.empty():
+            out.append(q.get_nowait())
+        return out
+
+    def test_a_short_line_is_transcribed_with_the_speech_right_after_it(self):
+        # 0.67 s of speech, 0.6 s of silence after its end, then 2.6 s more: one line, the pause in it.
+        script = {0: "start", 20: "end", 40: "start", 120: "end"}
+        p = self.sb.root / "j1.voice.wav"
+        p.write_bytes(header() + pcm(5.0))
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=1.5, join_gap_secs=1.0)
+        f.poll()
+        [(_, start, end, audio, parts)] = self.items(q)
+        self.assertEqual((start, end), (0.0, 121 * 512 / SR))
+        # In parts, for the worker to check each: the first up to where its speech stopped (chunk 20), so the
+        # pause between them is not in the audio; the second from where the speech went on.
+        self.assertEqual([(s, e, len(a)) for s, e, a in parts],
+                         [(0.0, 20 * 512 / SR, 20 * 512), (40 * 512 / SR, 121 * 512 / SR, 81 * 512)])
+        self.assertEqual(len(audio), 101 * 512)
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=0)          # without joining: two lines
+        f.poll()
+        self.assertEqual([(round(s, 3), round(e, 3)) for _, s, e, _ in self.segments(q)],
+                         [(0.0, round(21 * 512 / SR, 3)), (round(40 * 512 / SR, 3), round(121 * 512 / SR, 3))])
+
+    def test_a_blip_too_short_to_keep_counts_when_the_speaker_goes_on(self):
+        script = {0: "start", 8: "end", 18: "start", 60: "end"}              # 0.26 s, then 1.3 s
+        p = self.sb.root / "j2.voice.wav"
+        p.write_bytes(header() + pcm(3.0))
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=1.5, join_gap_secs=1.0)
+        f.poll()
+        [(_, start, end, _)] = self.segments(q)
+        self.assertEqual((start, end), (0.0, 61 * 512 / SR))
+
+    def test_a_short_line_goes_out_alone_once_no_speech_follows(self):
+        script = {0: "start", 20: "end", 100: "start", 200: "end"}
+        p = self.sb.root / "j3.voice.wav"
+        p.write_bytes(header())
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=1.5, join_gap_secs=1.0)
+        with open(p, "ab") as fh:
+            fh.write(pcm(51 * 512 / SR))                                      # 0.96 s after the line's end
+        f.poll()
+        self.assertTrue(q.empty())                                            # still waiting for more speech
+        with open(p, "ab") as fh:
+            fh.write(pcm(2 * 512 / SR, seed=1))                               # 1.0 s after it: no more speech
+        f.poll()
+        [(_, start, end, audio)] = self.segments(q)
+        self.assertEqual((start, end), (0.0, 21 * 512 / SR))                  # without the silence waited through
+        self.assertEqual(len(audio), 21 * 512)
+        with open(p, "ab") as fh:
+            fh.write(pcm(5.0, seed=2))
+        f.poll()
+        [(_, start, end, _)] = self.segments(q)                               # the next speech, on its own
+        self.assertEqual((round(start, 3), round(end, 3)), (round(100 * 512 / SR, 3), round(201 * 512 / SR, 3)))
+
+    def test_a_long_line_is_not_held_and_a_held_one_is_flushed(self):
+        p = self.sb.root / "j4.voice.wav"
+        p.write_bytes(header() + pcm(62 * 512 / SR))
+        f, q = self.follower(p, ScriptedVAD({0: "start", 60: "end"}), join_secs=1.5, join_gap_secs=1.0)
+        f.poll()
+        self.assertEqual(len(self.segments(q)), 1)                            # 1.95 s: out at once
+        p2 = self.sb.root / "j5.voice.wav"
+        p2.write_bytes(header() + pcm(30 * 512 / SR))
+        f, q = self.follower(p2, ScriptedVAD({0: "start", 20: "end"}), join_secs=1.5, join_gap_secs=1.0)
+        f.poll()
+        self.assertTrue(q.empty())
+        f.flush()                                                             # the recording ended meanwhile
+        [(_, start, end, audio)] = self.segments(q)
+        self.assertEqual((end, len(audio)), (21 * 512 / SR, 21 * 512))
+
+    def test_a_short_line_joins_the_speech_after_it_only_if_join_check_agrees(self):
+        script = {0: "start", 20: "end", 40: "start", 120: "end"}
+        p = self.sb.root / "j6.voice.wav"
+        p.write_bytes(header() + pcm(5.0))
+        asked = []
+
+        def apart(start, end, went_on, now, final=False):
+            asked.append((start, end, went_on, final))
+            return went_on is None                                        # held, then kept apart
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=1.5, join_gap_secs=1.0, join_check=apart)
+        f.poll()
+        self.assertEqual(asked, [(0.0, 21 * 512 / SR, None, False), (0.0, 21 * 512 / SR, 40 * 512 / SR, False)])
+        [(_, s1, e1, a1), (_, s2, e2, a2)] = self.segments(q)               # two lines, as two people's
+        self.assertEqual((s1, e1, len(a1)), (0.0, 21 * 512 / SR, 21 * 512))
+        self.assertEqual((s2, e2, len(a2)), (40 * 512 / SR, 121 * 512 / SR, 81 * 512))
+        for answer, lines in ((lambda w, final: True if w is None or final else None, 1),       # decided at the end
+                              (lambda w, final: True if w is None else None, 2),                 # never: no
+                              (lambda w, final: False, 2)):                                      # not even held
+            f, q = self.follower(p, ScriptedVAD(script), join_secs=1.5, join_gap_secs=1.0,
+                                 join_check=lambda start, end, went_on, now, final=False, a=answer: a(went_on, final))
+            f.poll()
+            f.flush()
+            self.assertEqual(len(self.segments(q)), lines)
+
+    def test_the_call_track_never_joins_and_its_lines_end_as_before(self):
+        seen = []
+        real, self.lt.VADIterator = self.lt.VADIterator, lambda model, **kw: seen.append(kw) or model
+        try:
+            mic, call = self.lt.track_followers(self.sb.root / "rec", 500, queue.Queue(), vad_model=FakeVAD)
+        finally:
+            self.lt.VADIterator = real
+        self.assertEqual([kw["min_silence_duration_ms"] for kw in seen], [500, 400])
+        self.assertEqual((mic.join_secs, call.join_secs), (DEFAULT_JOIN[0], 0))
+
+    def test_the_microphone_s_end_silence_follows_the_mode(self):
+        from silero_vad import VADIterator, load_silero_vad
+        real, self.lt.VADIterator = self.lt.VADIterator, VADIterator
+        try:
+            f = self.lt.TrackFollower(str(self.sb.root / "none.wav"), "我", load_silero_vad(onnx=True), queue.Queue())
+        finally:
+            self.lt.VADIterator = real
+        self.assertEqual(f.vad.min_silence_samples, DEFAULT_END_SILENCE_MS * SR / 1000)
+        f.set_end_silence(400)                                              # a room: several voices
+        self.assertEqual(f.vad.min_silence_samples, 400 * SR / 1000)
+
+    def test_no_short_line_is_held_after_a_cut_or_for_a_blip_under_the_padding(self):
+        class Pausing(ScriptedVAD):
+            """Speech cut at a pause at 1.28 s (SOFT_SEGMENT_SECS 1 s), ending a few chunks later."""
+            current_sample, temp_end = 0, 0
+
+            def __call__(self, chunk):
+                event = super().__call__(chunk)
+                self.current_sample = (self.n + 1) * 512
+                self.temp_end = 40 * 512 if 40 <= self.n < 44 else 0
+                return event
+
+        saved = self.lt.asr.SOFT_SEGMENT_SECS
+        self.lt.asr.SOFT_SEGMENT_SECS = 1.0
+        try:
+            p = self.sb.root / "j9.voice.wav"
+            p.write_bytes(header() + pcm(5.0))
+            f, q = self.follower(p, Pausing({0: "start", 52: "end", 60: "start", 120: "end"}), join_secs=1.5,
+                                 join_gap_secs=1.0)
+            f.poll()
+        finally:
+            self.lt.asr.SOFT_SEGMENT_SECS = saved
+        items = self.items(q)
+        self.assertEqual(round(items[-1][1], 3), round(60 * 512 / SR, 3))   # the rest of the cut is not held
+        self.assertEqual(len(items[-1]), 4)                                  # and joined into the next line
+        p2 = self.sb.root / "j10.voice.wav"
+        p2.write_bytes(header() + pcm(4.0))
+        f, q = self.follower(p2, ScriptedVAD({0: "start", 3: ("end", 2), 10: "start", 80: "end"}), join_secs=1.5,
+                             join_gap_secs=1.0)                              # 0.06 s: less than the padding
+        f.poll()
+        [(_, start, _, _)] = self.segments(q)
+        self.assertEqual(start, 10 * 512 / SR)
+
+    def test_a_held_line_goes_out_when_the_stem_stops_growing(self):
+        p = self.sb.root / "j7.voice.wav"
+        p.write_bytes(header() + pcm(30 * 512 / SR))
+        f, q = self.follower(p, ScriptedVAD({0: "start", 20: "end", 32: "start", 90: "end"}), join_secs=1.5,
+                             join_gap_secs=1.0)
+        f.poll()
+        self.assertFalse(f.poll())
+        self.assertTrue(q.empty())                                            # held, the stem just went quiet
+        f.last_growth -= 1.0                                                  # 1 s with nothing written
+        self.assertFalse(f.poll())
+        [(_, start, end, audio)] = self.segments(q)
+        self.assertEqual((start, end, len(audio)), (0.0, 21 * 512 / SR, 21 * 512))
+        with open(p, "ab") as fh:                                             # the stem goes on: speech at once,
+            fh.write(pcm(3.0, seed=3))                                        # not joined across the stall
+        f.poll()
+        [(_, start, end, _)] = self.segments(q)
+        self.assertEqual((start, end), (32 * 512 / SR, 91 * 512 / SR))
+
+    def test_how_short_a_line_is_does_not_count_the_silence_that_ended_it(self):
+        # 1 s of speech ended by a 1.6 s pause (a long end silence): still short, so it waits and joins.
+        script = {0: "start", 80: ("end", 31), 100: "start", 160: "end"}
+        p = self.sb.root / "j8.voice.wav"
+        p.write_bytes(header() + pcm(6.0))
+        f, q = self.follower(p, ScriptedVAD(script), join_secs=2.5, join_gap_secs=1.5)
+        f.poll()
+        [(_, start, end, _)] = self.segments(q)
+        self.assertEqual((start, end), (0.0, 161 * 512 / SR))
+
+    def test_lines_end_after_a_longer_pause_and_short_ones_wait_by_default(self):
+        seen = {}
+        real, self.lt.VADIterator = self.lt.VADIterator, lambda model, **kw: seen.update(kw) or model
+        try:
+            f = self.lt.TrackFollower(str(self.sb.root / "none.wav"), "我", FakeVAD(), queue.Queue())
+        finally:
+            self.lt.VADIterator = real
+        self.assertEqual(seen["min_silence_duration_ms"], DEFAULT_END_SILENCE_MS)
+        self.assertEqual((f.join_secs, f.join_gap_secs), DEFAULT_JOIN)
+
+    def test_a_breath_between_two_phrases_does_not_end_the_line(self):
+        """Real Silero VAD on synthetic speech: two phrases with a 0.55 s breath between them."""
+        first = synth_speech(self.sb.root / "phrase1.wav", "Testing one two three")
+        second = synth_speech(self.sb.root / "phrase2.wav", "and four five six seven")
+        if not (first and second):
+            self.skipTest("macOS say is unavailable")
+        import soundfile as sf
+        from silero_vad import VADIterator, load_silero_vad
+        a, _ = sf.read(first, dtype="int16")
+        b, _ = sf.read(second, dtype="int16")
+        trim = lambda x: x[np.flatnonzero(np.abs(x) > 300)[0]:np.flatnonzero(np.abs(x) > 300)[-1] + 1]  # noqa: E731
+        audio = np.concatenate([np.zeros(SR // 2, "<i2"), trim(a), np.zeros(int(0.55 * SR), "<i2"), trim(b),
+                                np.zeros(2 * SR, "<i2")])
+        p = self.sb.root / "breath.voice.wav"
+        p.write_bytes(header() + audio.astype("<i2").tobytes())
+        real, self.lt.VADIterator = self.lt.VADIterator, VADIterator
+        try:
+            counts = {}
+            for name, cutting in (("before", {"end_silence_ms": 400, "join_secs": 0}), ("default", {})):
+                q = queue.Queue()
+                f = self.lt.TrackFollower(str(p), "我", load_silero_vad(onnx=True), q, **cutting)
+                f.poll()
+                f.flush()
+                counts[name] = len(self.segments(q))
+        finally:
+            self.lt.VADIterator = real
+        self.assertEqual(counts, {"before": 2, "default": 1})
 
     def test_growing_file_yields_segments_with_track_times(self):
         p = self.sb.root / "a.voice.wav"
@@ -231,6 +467,83 @@ class WholeProgram(unittest.TestCase):
         rows = [json.loads(l) for l in out.read_text().splitlines()]
         self.assertEqual([x for x in rows if x["speaker"] == "我"], [])
 
+    def phrase(self, text):
+        """`say` speech, trimmed to its sound, as float32."""
+        import soundfile as sf
+        wav = synth_speech(self.sb.root / f"phrase-{abs(hash(text))}.wav", text)
+        if not wav:
+            self.skipTest("macOS `say` is not available")
+        a, _ = sf.read(wav, dtype="float32")
+        loud = np.flatnonzero(np.abs(a) > 0.01)
+        return a[loud[0]:loud[-1] + 1]
+
+    def run_growing(self, base, out, voice, system):
+        """The transcriber on a call whose stem is all there and a microphone stem written while it runs (as live:
+        the call track is read before the microphone's speech arrives)."""
+        to_pcm = lambda x: (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()  # noqa: E731
+        Path(f"{base}.system.wav").write_bytes(header() + to_pcm(system))
+        mic = Path(f"{base}.voice.wav")
+        mic.write_bytes(header())
+        err = self.sb.root / f"{base.name}.err"
+        with open(err, "w") as fe:
+            proc = subprocess.Popen([sys.executable, str(APP / "bin" / "live_transcriber.py"), f"{base}.wav",
+                                     str(out)], env=self.env, stderr=fe, stdout=subprocess.DEVNULL)
+            deadline = time.time() + 60
+            while "following" not in err.read_text() and time.time() < deadline:
+                time.sleep(0.1)
+            time.sleep(1.0)
+            data = to_pcm(voice)
+            step = SR // 2 * 2                                            # 0.5 s of audio every 0.1 s
+            for i in range(0, len(data), step):
+                with open(mic, "ab") as fh:
+                    fh.write(data[i:i + step])
+                time.sleep(0.1)
+            proc.wait(timeout=120)
+        return proc.returncode, err.read_text()
+
+    def test_a_held_echo_part_is_dropped_and_the_user_s_reply_kept(self):
+        """A short piece of call echo on the microphone, then the user's own reply: the echo must not be joined
+        into the user's line (it would be written as 我)."""
+        echo, reply = self.phrase("Okay"), self.phrase("I think we should ship it on Monday")
+        z = lambda secs: np.zeros(int(secs * SR), np.float32)  # noqa: E731
+        voice = np.concatenate([z(0.5), echo * 0.2, z(0.8), reply, z(2.5)])
+        system = np.concatenate([z(0.5), echo, z(len(voice) / SR - 0.5 - len(echo) / SR)])
+        reply_start = 0.5 + len(echo) / SR + 0.8
+        self.sb.minutes(recording=False)
+        base, out = self.sb.root / "m7", self.sb.root / "m7.jsonl"
+        code, err = self.run_growing(base, out, voice, system)
+        self.assertEqual(code, 0, err[-2000:])
+        self.assertIn("call echo", err)
+        mine = [json.loads(l) for l in out.read_text().splitlines() if json.loads(l)["speaker"] == "我"]
+        self.assertTrue(mine, err[-2000:])
+        self.assertTrue(all(r["start"] >= reply_start - 0.1 for r in mine), (mine, reply_start))
+
+    def test_a_short_line_joined_over_a_quiet_gap_keeps_the_user_s_level(self):
+        """No voiceprint: the level gate decides. Joined with the pause between them, the two parts would sound too
+        quiet to be the user; each part on its own is loud enough."""
+        rms = lambda x: float(np.sqrt(np.mean(np.square(x))))  # noqa: E731
+        # Each part at the same level of its own, whatever the voice `say` uses: one factor for both left the
+        # short "Okay" under the gate with a quieter voice (a fresh Mac's default).
+        first, second = (p * (0.05 / rms(p)) for p in (self.phrase("Okay"), self.phrase("one two three")))
+        z = lambda secs: np.zeros(int(secs * SR), np.float32)  # noqa: E731
+        voice = np.concatenate([z(0.5), first, z(1.9), second, z(2.5)])
+        second_end = 0.5 + (len(first) + len(second)) / SR + 1.9
+        whole = voice[int(0.5 * SR):int((second_end + 0.5) * SR)]           # as joined before: pause and all
+        self.assertLess(rms(whole), 0.035)                                   # SelfLevelGate.DEFAULT would drop it
+        self.assertGreater(min(rms(np.concatenate([first, z(0.2)])), rms(np.concatenate([second, z(0.5)]))), 0.035)
+        self.sb.minutes(recording=False)
+        base, out = self.sb.root / "m8", self.sb.root / "m8.jsonl"
+        (self.sb.fake / "asr.log").unlink(missing_ok=True)
+        code, err = self.run_growing(base, out, voice, np.zeros_like(voice))
+        self.assertEqual(code, 0, err[-2000:])
+        self.assertNotIn("near the mic", err)
+        mine = [json.loads(l) for l in out.read_text().splitlines() if json.loads(l)["speaker"] == "我"]
+        self.assertEqual(len(mine), 1, err[-2000:])                          # one line, both parts
+        self.assertLess(mine[0]["start"], 0.5 + len(first) / SR)             # it starts in the first part
+        self.assertGreater(mine[0]["end"], second_end - 0.1)
+        heard = [json.loads(l)["seconds"] for l in (self.sb.fake / "asr.log").read_text().splitlines()]
+        self.assertLess(max(heard), len(whole) / SR - 1.0)                  # most of the 1.9 s pause cut out
+
     def test_resume_skips_what_was_transcribed(self):
         if not self.speech:
             self.skipTest("macOS `say` is not available")
@@ -248,6 +561,27 @@ class WholeProgram(unittest.TestCase):
         self.assertEqual(len(out.read_text().splitlines()), n)               # no duplicates
         if out.with_name("m3.speakers.json").exists():
             self.assertIn("speakers restored", r.stderr)
+
+    def test_a_restart_goes_on_in_the_language_each_track_was_in(self):
+        # [asr] language = "auto" (the default): the call was in English before the restart; the restarted
+        # transcriber tells the model English for the call track at once, not the user's Chinese again.
+        if not self.speech:
+            self.skipTest("macOS `say` is not available")
+        base = self.sb.root / "m9"
+        self.stems(base)
+        self.sb.minutes(recording=False)
+        out = self.sb.root / "m9.jsonl"
+        before = ["Can we ship it on Tuesday", "The tests are all green now", "Then we launch next week"]
+        out.write_text("".join(json.dumps({"ts": "2026-01-15T10:00:0%d" % i, "start": i * 0.1, "end": i * 0.1 + 0.1,
+                                           "speaker": "其他人", "text": t, "engine": "primary", "who": "A"}) + "\n"
+                               for i, t in enumerate(before)))
+        log = self.sb.fake / "asr.log"
+        log.unlink(missing_ok=True)
+        r = self.run_transcriber(base, out)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        told = [json.loads(l)["language"] for l in log.read_text().splitlines()]
+        self.assertIn("English", told, told)                                 # the call track, from its first line
+        self.assertIn("Chinese", told, told)                                 # the microphone: still the user's
 
     def test_missing_model_exits_at_once_without_downloading(self):
         """A missing model must not be downloaded mid-meeting (that can take minutes with nothing transcribed)."""
@@ -317,6 +651,107 @@ class RoomSpeaker(unittest.TestCase):
             def embed(self, audio):
                 return np.array([1.0, 0.0], dtype=np.float32) if audio.mean() > 0 else np.array([0.0, 1.0], dtype=np.float32)
         return Voice(enrolled)
+
+    def test_the_microphone_joins_short_lines_only_in_a_call_and_never_with_its_echo(self):
+        lt = self.lt
+
+        class Watch:
+            room_from = 99.0
+
+            def at(self, t):
+                return "room" if t >= self.room_from else "call"
+
+        class Call:
+            samples_read, level, last_growth = 10 * SR, 0.0, time.time()
+
+            def rms_between(self, start, end):
+                self.asked = (start, end)
+                return self.level
+
+        watch, call = Watch(), Call()
+        join = lt.MicJoin(watch, call)
+        # A short line 1.0-2.0 s, the user going on at 3.0 s, read up to 4.0 s.
+        self.assertTrue(join(1.0, 2.0, None, 2.0))                       # a call: hold the short line
+        self.assertTrue(join(1.0, 2.0, 3.0, 4.0))                        # the call quiet: the user went on
+        self.assertEqual(call.asked, (1.0, 4.0))                         # from the short line's own start
+        call.level = 0.05
+        self.assertFalse(join(1.0, 2.0, 3.0, 4.0))                       # the call talking: echo
+        call.level = 0.0
+        self.assertIsNone(join(1.0, 2.0, 3.0, 3.1))                      # 0.1 s into the speech: too soon
+        call.samples_read = int(3.1 * SR)
+        self.assertIsNone(join(1.0, 2.0, 3.0, 4.0))                      # the call not read that far yet: wait
+        self.assertFalse(join(1.0, 2.0, 3.0, 4.0, final=True))           # ... and no answer by the end: no
+        self.assertFalse(join(1.0, 2.0, 3.0, 5.5))                       # ... nor after 2 s of speech
+        call.last_growth = time.time() - 5                               # Minutes stopped writing the call: silent
+        self.assertTrue(join(1.0, 2.0, 3.0, 4.0))                        # decided at once on what was read
+        self.assertEqual(call.asked, (1.0, 3.1))
+        watch.room_from = 2.5                                            # switched to a room in between
+        self.assertFalse(join(1.0, 2.0, 3.0, 4.0))
+        watch.room_from = 0.0                                            # a room: several voices, never held
+        self.assertFalse(join(1.0, 2.0, None, 2.0))
+
+    def parts_checked(self, parts, voice=None, call_level=0.0):
+        class Call:
+            def rms_between(self, start, end):
+                return call_level
+
+        waits = []
+        gate = self.lt.asr.SelfLevelGate()
+        kept = self.lt.users_parts(parts, Call(), voice, 0.4, gate, waits.append)
+        return kept, waits
+
+    def scored_voice(self):
+        """A voiceprint whose embedding is the sign of the audio (the user: positive); unscored under 0.5 s, as
+        voiceprint.Voiceprint.score."""
+        voice = self.voice([1.0, 0.0])
+        voice.score = lambda a: None if len(a) < SR * 0.5 else float(np.dot(voice.embed(a), voice.enrolled))
+        return voice
+
+    def test_a_short_word_from_someone_else_is_not_joined_into_the_user_s_line(self):
+        voice = self.scored_voice()
+        other = (1.0, 1.3, np.full(int(0.3 * SR), -0.1, np.float32))            # "對" from a colleague: 0.3 s
+        mine = (2.0, 3.5, np.full(int(1.5 * SR), 0.1, np.float32))
+        kept, waits = self.parts_checked([other, mine], voice)
+        self.assertEqual([p[0] for p in kept], [2.0])                           # scored with its pause: not the user
+        kept, _ = self.parts_checked([(1.0, 1.3, -other[2]), mine], voice)
+        self.assertEqual([p[0] for p in kept], [1.0, 2.0])                      # the user's own short word stays
+
+    def test_a_joined_line_waits_for_the_call_once(self):
+        parts = [(1.0, 1.4, np.full(int(0.4 * SR), 0.1, np.float32)),
+                 (2.0, 3.5, np.full(int(1.5 * SR), 0.1, np.float32))]
+        kept, waits = self.parts_checked(parts)
+        self.assertEqual(waits, [3.5])                                           # for the line's end, once
+        self.assertEqual(len(kept), 2)
+
+    def test_too_little_left_of_a_joined_line_is_not_transcribed(self):
+        voice = self.scored_voice()
+        mine = (1.0, 1.2, np.full(int(0.2 * SR), 0.1, np.float32))              # 0.2 s of the user
+        other = (2.0, 3.5, np.full(int(1.5 * SR), -0.1, np.float32))
+        self.assertEqual(self.parts_checked([mine, other], voice)[0], [])       # 0.2 s left: skipped
+        self.assertEqual(len(self.parts_checked([mine, mine, other], voice)[0]), 2)   # 0.4 s: kept
+
+    def test_each_look_reads_the_call_first_and_cuts_the_microphone_for_the_mode_now(self):
+        order = []
+
+        class Track:
+            def __init__(self, name):
+                self.name = name
+
+            def set_end_silence(self, ms):
+                order.append((self.name, "end silence", ms))
+
+            def poll(self):
+                order.append((self.name, "poll"))
+                return self.name == "mic"
+
+        class Watch:
+            now = "room"
+        self.assertTrue(self.lt.read_tracks(Track("mic"), Track("call"), Watch(), 500))
+        self.assertEqual(order, [("mic", "end silence", 400), ("call", "poll"), ("mic", "poll")])  # a restart in a
+        order.clear()                                                    # room: its backlog cut as a room's
+        Watch.now = "call"
+        self.lt.read_tracks(Track("mic"), Track("call"), Watch(), 500)
+        self.assertEqual(order[0], ("mic", "end silence", 500))
 
     def test_the_voiceprint_decides_and_others_get_their_vector(self):
         lt, me = self.lt, self.voice([1.0, 0.0])

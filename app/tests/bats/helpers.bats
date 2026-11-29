@@ -166,3 +166,99 @@ PY
   run --separate-stderr "$CAPTURE" --compare "$FRAMES/a.jpg" "$FRAMES/c.jpg"
   [ "$output" = same ]
 }
+
+sharing_check() {   # sharing_check <windows json>: what sharing.json would say about these windows
+  printf '%s' "$1" > "$BATS_TEST_TMPDIR/windows.json"
+  run --separate-stderr "$CAPTURE" --sharing-check "$BATS_TEST_TMPDIR/windows.json"
+}
+
+@test "screen-capture --sharing-check: sharing the screen, a slide show, and neither (do not disturb)" {
+  [ -x "$CAPTURE" ] || skip "screen-capture is not built"
+  D='"displays": [[0, 0, 1512, 982], [1512, 0, 1920, 1080]]'
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"meet.google.com is sharing your screen.\", \"bounds\": [600, 900, 420, 44]}], $D}"
+  [ "$output" = '{"at":0,"presenting":false,"sharing":true,"why":"Google Chrome: meet.google.com is sharing your screen."}' ]
+  sharing_check "{\"windows\": [{\"owner\": \"zoom.us\", \"title\": \"Zoom Share Toolbar Window\", \"bounds\": [0, 0, 600, 50]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  # Each app's titles count only for its own windows, and where they belong in the title.
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"What you are sharing with third parties\", \"bounds\": [0, 0, 900, 700]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"Fix the sharing toolbar - Issue 12\", \"bounds\": [0, 0, 900, 700]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Safari\", \"title\": \"Zoom Share Toolbar Window\", \"bounds\": [0, 0, 900, 700]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"Why Chrome is sharing your screen with sites - Help\", \"bounds\": [0, 0, 900, 700]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  # A browser window's title is its tab's: a page that only mentions sharing is no sharing bar (twelfth review).
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"Why Chrome says meet.google.com is sharing your screen\", \"bounds\": [0, 0, 1440, 900]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"meet.google.com is sharing your screen.\", \"bounds\": [0, 0, 1440, 900]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  # An extension captures: its name (several words) on the bar (thirteenth review).
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"Loom – Screen Recorder & Screen Capture is sharing your screen.\", \"bounds\": [600, 900, 520, 44]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"meet.google.com 正在分享你的螢幕\", \"bounds\": [600, 900, 420, 44]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  # Text after the phrase (and its audio): still the bar (fourteenth review).
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"meet.google.com 正在分享你的螢幕和音訊。\", \"bounds\": [600, 900, 420, 44]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"meet.google.com 正在分享你的螢幕和音訊。\", \"bounds\": [0, 0, 1440, 900]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft Teams\", \"title\": \"Sharing control bar | Microsoft Teams\", \"bounds\": [0, 0, 600, 50]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft Edge\", \"title\": \"teams.microsoft.com is sharing a window\", \"bounds\": [0, 0, 600, 50]}], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  # Someone else shares: not the user's screen.
+  sharing_check "{\"windows\": [{\"owner\": \"zoom.us\", \"title\": \"Alex is sharing their screen\", \"bounds\": [0, 0, 600, 50]}], $D}"
+  [[ "$output" == *'"sharing":false'* ]] || false
+  # A title from [notify] sharing_titles.
+  sharing_check "{\"windows\": [{\"owner\": \"Around\", \"title\": \"Presenting to the room\", \"bounds\": [0, 0, 600, 50]}], \"titles\": [\"presenting to\"], $D}"
+  [[ "$output" == *'"sharing":true'* ]] || false
+  # Keynote's slide show on the second display; its document window in full screen keeps the file name.
+  sharing_check "{\"windows\": [{\"owner\": \"Keynote\", \"title\": \"\", \"bounds\": [1512, 0, 1920, 1080]}], $D}"
+  [ "$output" = '{"at":0,"presenting":true,"sharing":false,"why":"Keynote: "}' ]
+  sharing_check "{\"windows\": [{\"owner\": \"Keynote\", \"title\": \"Plan.key\", \"bounds\": [0, 0, 1512, 982]}], $D}"
+  [[ "$output" == *'"presenting":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft PowerPoint\", \"title\": \"PowerPoint Slide Show - Plan.pptx\", \"bounds\": [0, 0, 1512, 982]}], $D}"
+  [[ "$output" == *'"presenting":true'* ]] || false
+  # A deck whose name says "Slide Show", edited in a window or in full screen, is no slide show; nor a slide-show
+  # title on a window that covers no display.
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft PowerPoint\", \"title\": \"Slide Show ideas.pptx\", \"bounds\": [100, 100, 900, 700]}], $D}"
+  [[ "$output" == *'"presenting":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft PowerPoint\", \"title\": \"Slide Show ideas.pptx\", \"bounds\": [0, 0, 1512, 982]}], $D}"
+  [[ "$output" == *'"presenting":false'* ]] || false
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft PowerPoint\", \"title\": \"PowerPoint Slide Show - Plan.pptx\", \"bounds\": [100, 100, 900, 700]}], $D}"
+  [[ "$output" == *'"presenting":false'* ]] || false
+  # Without the Screen Recording permission every title is empty: nothing is told, not even an untitled full-screen
+  # Keynote or PowerPoint window (twelfth review).
+  sharing_check "{\"windows\": [{\"owner\": \"Keynote\", \"title\": \"\", \"bounds\": [1512, 0, 1920, 1080]}], \"readable\": false, $D}"
+  [ "$output" = '{"at":0,"presenting":false,"sharing":false,"why":""}' ]
+  sharing_check "{\"windows\": [{\"owner\": \"Microsoft PowerPoint\", \"title\": \"\", \"bounds\": [0, 0, 1512, 982]}], \"readable\": false, $D}"
+  [[ "$output" == *'"presenting":false'* ]] || false
+  # An ordinary meeting: nothing.
+  sharing_check "{\"windows\": [{\"owner\": \"Google Chrome\", \"title\": \"Meet - Weekly sync\", \"bounds\": [0, 0, 1512, 982]}], $D}"
+  [ "$output" = '{"at":0,"presenting":false,"sharing":false,"why":""}' ]
+}
+
+@test "screen-capture --sharing-watch: sharing.json is written again every few seconds on its own timer" {
+  [ -x "$CAPTURE" ] || skip "screen-capture is not built"
+  OUT="$BATS_TEST_TMPDIR/watch"
+  "$CAPTURE" --sharing-watch "$OUT" --every 0.5 --stop-file "$OUT/STOP" 2>/dev/null &
+  pid=$!
+  for _ in $(seq 1 50); do [ -f "$OUT/sharing.json" ] && break; sleep 0.1; done
+  first="$("$VENV_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["at"])' "$OUT/sharing.json")"
+  sleep 1.5
+  second="$("$VENV_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["at"])' "$OUT/sharing.json")"
+  touch "$OUT/STOP"
+  wait "$pid"
+  "$VENV_PY" -c 'import sys; a, b = map(float, sys.argv[1:]); assert b - a >= 0.9, (a, b)' "$first" "$second"
+}
+
+@test "screen-capture --sharing-watch ends by itself after --max-secs (a watch the engine lost track of)" {
+  [ -x "$CAPTURE" ] || skip "screen-capture is not built"
+  OUT="$BATS_TEST_TMPDIR/watch"
+  start=$(date +%s)
+  run --separate-stderr "$CAPTURE" --sharing-watch "$OUT" --every 0.5 --max-secs 1 --sharing-title "presenting to"
+  [ "$status" -eq 0 ]
+  [ $(( $(date +%s) - start )) -lt 10 ]
+  [ -f "$OUT/sharing.json" ]
+}

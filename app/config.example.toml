@@ -63,11 +63,36 @@ detail = "medium"         # answer length: "short" (one sentence), "medium" (two
 max_per_minute = 4        # cap on meeting questions answered per minute (questions to you are never capped)
 known_terms_file = "~/.config/meeting-copilot/known_terms.txt"   # one term per line: never explained
 
+[bilingual]               # Chinese and English, each part on its own; with second_language "auto" nothing more is
+                          # done (or spent) while everyone speaks your language
+second_language = "auto"  # the notes' second language. "auto" = the other one of Chinese and English (English for a
+                          # Chinese user, Traditional Chinese for an English one), in a meeting held in another
+                          # language than yours; or "en", "zh-TW", "zh-CN", then used in every meeting
+answers = true            # a question asked in another language: an answer in that language to read out, then the
+                          # same in yours
+subtitles = true          # what the others say in another language, translated into yours under their line (the
+                          # fast model, a few lines at a time; needs show_transcript)
+notes = true              # summaries, items and explanations once more in the second language (with "auto": in
+                          # a meeting held in another language than yours)
+
 [notify]                  # which macOS notifications to show
 types = ["heard_name", "explain", "mention", "my_todo", "question_to_me",
          "decision", "deadline", "risk", "other_todo"]
 min_gap_secs = 0          # minimum seconds between two notifications
 sounds = { heard_name = "Ping", mention = "Ping", question_to_me = "Ping", my_todo = "Ping" }
+# Do not disturb: no notification and no sound at all, the engine's own notices included; the live notes still
+# get everything, and a problem shows quietly in the menu instead. Categories for the exceptions: the types above,
+# plus "recording" (started, stopped, mode switched, call audio back...), "problem" (recording failed, call audio
+# lost, notes paused...) and "done" (meeting notes ready).
+dnd_mode = "auto"         # "auto": off while one of dnd_auto_when holds; "manual": a switch in the menu and the
+                          # live-notes window
+dnd_auto_when = ["sharing", "room", "presenting"]   # sharing the screen in a call app or browser, a room-mode
+                          # meeting, a full-screen Keynote / PowerPoint slide show. Sharing and slide shows are
+                          # only seen while recording with [screen] enabled = true and [asr] live = true.
+dnd_auto_allow = []       # categories still notified while auto turned them off (they show on the shared screen)
+dnd_manual_allow = []     # categories still notified while the manual switch is on
+sharing_titles = []       # more window titles (case-insensitive, part of the title) that mean the screen is shared
+                          # (a list; one title as a plain string also works)
 
 [audio]
 mic_device = ""           # microphone to record from: the name `minutes devices` prints, without
@@ -98,6 +123,9 @@ live = true               # per-speaker live transcription; falls back to Minute
 primary_model = "auto"    # "auto" = by language (Chinese: TEA-ASR-1.1, English: Qwen3-ASR-1.7B); or a model id / local path
 fallback_model = "auto"   # "auto" = by language (Chinese: Qwen3-ASR-1.7B, English: Parakeet TDT v2)
 corrections_file = "~/.config/meeting-copilot/asr_corrections.txt"   # "heard => meant" per line, e.g. pie torch => PyTorch
+language = "auto"         # the meeting's spoken language: "auto", "zh" (Chinese), "en" (English) or "mixed"
+                          # (Chinese with English words in it). auto starts in your language and follows what
+                          # the recent lines are said in
 
 [paths]
 meetings_dir = "~/meetings"

@@ -61,13 +61,24 @@ def recover(transcript, system_stem, tr, voiceprint, started_at, log=print, mixe
     # call stem holds of them is not missing.
     have = rows if mixed else [r for r in rows if speakers.track_of(r) == "system" or r.get("speaker") == i18n.OTHERS]
     out = []
-    for a, b in gaps(tr.speech_spans(audio), have):
+    # [asr] language = "auto": each gap is heard in the language the call was in just before it: the call track's
+    # rows that end before the gap, then the gaps before it (transcribe_segment follows its own lines), in time order.
+    # Nothing carried over from another part the same transcriber went through.
+    tr.set_language(tr.meeting_language)
+    call = sorted((r for r in rows if speakers.track_of(r) == "system"), key=lambda r: float(r.get("end", 0)))
+    seen = 0
+    for a, b in sorted(gaps(tr.speech_spans(audio), have)):
+        while seen < len(call) and float(call[seen].get("end", 0)) <= a:
+            tr.follow(call[seen].get("text", ""), "system")
+            seen += 1
         piece = audio[int(a * asr.SAMPLE_RATE):int(b * asr.SAMPLE_RATE)]
-        seg = tr.transcribe_segment(piece, a, b)
+        # The user's own voice is not the call's: left out before it is heard, so its language is not taken for the
+        # call's either (transcribe_segment follows what it hears).
+        if mixed and getattr(voiceprint, "enrolled", None) is not None and (voiceprint.score(piece) or 0) >= threshold:
+            continue
+        seg = tr.transcribe_segment(piece, a, b, track="system")
         if seg.engine == "dropped" or not seg.text:
             continue
-        if mixed and getattr(voiceprint, "enrolled", None) is not None and (voiceprint.score(piece) or 0) >= threshold:
-            continue                                      # the user's own voice: not the call's
         out.append({"ts": _iso(started_at + a), "start": round(a, 2), "end": round(b, 2), "speaker": i18n.OTHERS,
                     "text": seg.text, "engine": seg.engine, "track": "system", "recovered": True})
         log(f"recovered {a:.1f}-{b:.1f}s: {seg.text[:40]}")

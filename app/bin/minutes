@@ -17,8 +17,9 @@ case "$1" in
     done
     mkdir -p "$STATE"
     plist="$STATE/$LABEL.plist"
-    # A recording gets a config of its own: a lighter pass after it stops, as our transcript replaces Minutes'
-    # (lib/minutes_record.py). Without one Minutes uses the user's config as it is.
+    # A recording gets a config of its own: no "processing complete" notification of Minutes' own (the engine's
+    # says it, and keeps to do not disturb), and a lighter pass after it stops, as our transcript replaces Minutes'
+    # (lib/minutes_record.py). Without one (Minutes' config cannot be read) Minutes uses the user's config as it is.
     recording_config=""
     if [ "$1" = record ] && "$PYTHON" "$APP_DIR/tools/setup_minutes.py" --recording-config \
          "$STATE/minutes-recording.toml" >/dev/null 2>&1; then

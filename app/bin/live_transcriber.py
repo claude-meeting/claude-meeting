@@ -51,6 +51,7 @@ import voiceprint  # noqa: E402
 HEADER_BYTES = 44
 POLL_SECS = 0.5
 VAD_CHUNK = 512                     # Silero streaming window at 16 kHz
+VAD_PAD_SECS = 0.2                  # the VAD's padding around speech
 MAX_IDLE_SECS = 120      # no growth at all for this long: the recording is over, whatever `status` says
 IDLE_EXIT_SECS = 20                 # no growth this long after recording stopped -> finish
 MEMORY_LOG_SECS = 300               # how often the model's memory goes to the log
@@ -60,6 +61,76 @@ MODES = ("call", "room")
 
 SHORT_SECS = 0.5                    # shorter: too short for a voiceprint score (voiceprint.Voiceprint.score)
 KEEP_GAP_SECS = 3.0                 # a short line goes with the previous microphone line if it ended this recently
+
+
+class MicJoin:
+    """TrackFollower.join_check for the microphone. Short lines are joined only in a call, where the microphone is one
+    voice, the user's: in a room it holds several, and a short "好" from one person must not go into another's reply
+    under one label and one voiceprint (the call track, with several voices too, joins nothing); both parts must be
+    in call mode. What the call says leaks into the microphone: no join while the call track has sound anywhere from
+    the short line's start on (echo; the worker also checks each part on its own). Undecided (None) until the call
+    track has been read COVER_SECS into the speech after the short line, unless the call track has stopped growing
+    (Minutes pauses it while the call is silent): then what was read decides. Never undecided for more than
+    MAX_UNDECIDED_SECS of speech, nor once that speech ends."""
+
+    COVER_SECS = 0.3
+    MAX_UNDECIDED_SECS = 2.0
+    CALL_STALLED_SECS = 1.0             # the call track not written for this long: silent
+
+    def __init__(self, watch, call):
+        self.watch, self.call = watch, call
+
+    def __call__(self, start, end, went_on, now, final=False):
+        if self.watch.at(start) != "call" or (went_on is not None and self.watch.at(went_on) != "call"):
+            return False
+        if went_on is None:
+            return True                       # hold the short line: one voice, the speaker may go on
+        need = min(went_on + self.COVER_SECS, now) if final else went_on + self.COVER_SECS
+        known = self.call.samples_read / asr.SAMPLE_RATE
+        stalled = time.time() - self.call.last_growth >= self.CALL_STALLED_SECS
+        if now < need or (known < need and not stalled):
+            return False if final or now - went_on > self.MAX_UNDECIDED_SECS else None
+        return self.call.rms_between(start, min(now, known)) <= asr.CALL_ACTIVE_RMS
+
+
+def users_parts(parts, call, voice, threshold, self_gate, wait_for_call):
+    """Call mode: the parts of a microphone line that are the user, not call echo or someone near the mic (logged);
+    [] when what is left is under 0.3 s (too little to transcribe). parts: [(start, end, audio)], one for a line
+    that was not joined. Waits once for the call track to catch up to the line's end, for the echo check."""
+    wait_for_call(parts[-1][1])
+    joined = len(parts) > 1
+    kept = [p for p in parts if _users_part(*p, call, voice, threshold, self_gate, joined)]
+    return kept if sum(len(p[2]) for p in kept) >= asr.SAMPLE_RATE * 0.3 else []
+
+
+def _users_part(start, end, audio, call, voice, threshold, self_gate, joined):
+    level = asr.rms(audio)
+    scored = audio
+    if voice and joined and len(audio) < asr.SAMPLE_RATE * SHORT_SECS:
+        # A short part of a joined line ("對"): scored with the pause after it, else the lenient level rule below
+        # would let anyone near the mic into the user's line.
+        scored = np.pad(audio, (0, int(asr.SAMPLE_RATE * SHORT_SECS) - len(audio)))
+    score = voice.score(scored) if voice else None
+    if score is not None:
+        # Voiceprint first: echo only carries other people's voices, so a match is the user even while they talk
+        # over the call, where the level rule would drop them (in offline replays of call echo over the user's
+        # speech it kept far more of them).
+        self_gate.levels.append(level)
+        if score < threshold:
+            log(f"我 {start:.1f}-{end:.1f}s dropped (voiceprint {score:.2f} < {threshold}: "
+                "not the user, or call echo)")
+            return False
+    elif voice and joined:
+        log(f"我 {start:.1f}-{end:.1f}s dropped (part of a joined line the voiceprint cannot score)")
+        return False
+    elif asr.is_echo(level, call.rms_between(start, end)):
+        log(f"我 {start:.1f}-{end:.1f}s dropped (call echo)")
+        return False
+    elif not self_gate.accept(level):
+        log(f"我 {start:.1f}-{end:.1f}s dropped (rms {level:.3f} < {self_gate.threshold():.3f}: "
+            "likely someone near the mic)")
+        return False
+    return True
 
 
 def room_speaker(audio, voice, threshold, last_mic):
@@ -213,7 +284,17 @@ def log(msg):
 class TrackFollower:
     """Reads new PCM from a growing WAV and emits finished speech segments."""
 
-    def __init__(self, path, speaker, vad_model, out_q):
+    def __init__(self, path, speaker, vad_model, out_q, end_silence_ms=None, join_secs=None, join_gap_secs=None,
+                 join_check=None):
+        """end_silence_ms, join_secs, join_gap_secs: how speech is cut into lines (asr.END_SILENCE_MS, JOIN_SECS,
+        JOIN_GAP_SECS by default; join_secs 0: never joined). join_check(start, end, went_on, now, final): whether a
+        short line (track seconds `start`-`end`) is held for more speech (went_on None), and then whether it stays one
+        line with the speech that went on at `went_on`, read up to `now`: True, False, or None for not yet (asked again
+        with each chunk; final: that speech ended, so no answer means no). None: always.
+
+        A segment goes to out_q as (speaker, start, end, audio), or for one joined from several parts as (speaker,
+        start, end, audio, parts): parts [(start, end, audio)], each up to where its speech stopped (the pause between
+        them cut to the VAD's padding), audio the parts one after another. The worker checks each part on its own."""
         self.path, self.speaker, self.out_q = path, speaker, out_q
         self.offset = HEADER_BYTES
         self.inode = None                 # the stem file's identity: a new recording means a new file
@@ -221,8 +302,19 @@ class TrackFollower:
         self.samples_read = 0
         self.base_chunk = 0               # VAD chunks before chunk_rms[0] when resuming mid-file
         self.pending = np.zeros(0, dtype=np.float32)
+        end_silence_ms = asr.END_SILENCE_MS if end_silence_ms is None else end_silence_ms
         self.vad = VADIterator(vad_model, sampling_rate=asr.SAMPLE_RATE,
-                               min_silence_duration_ms=400, speech_pad_ms=200)
+                               min_silence_duration_ms=end_silence_ms, speech_pad_ms=int(VAD_PAD_SECS * 1000))
+        self.join_secs = asr.JOIN_SECS if join_secs is None else join_secs
+        self.join_gap_secs = asr.JOIN_GAP_SECS if join_gap_secs is None else join_gap_secs
+        self.join_check = join_check
+        self.held = None                  # (end sample, chunks, part) of a short line waiting for the speaker to go on
+        self.joined = None                # (end sample, chunks, chunk index, sample, part): a short line and the
+                                          # speech that went on after it, until join_check decides
+        self.parts = []                   # earlier parts of the current line: (from chunk, to chunk, start, end sample)
+        self.after_cut = False            # the current line began where long speech was cut, not at a VAD start
+        self.part_from, self.part_start = 0, 0   # where the current part began: chunk index, sample
+        self.vad_samples = 0              # samples the VAD has seen (its own count: from 0 when resuming mid-file)
         self.speech = []                  # chunks of the current utterance
         self.speech_start = None          # seconds from track start
         self.last_growth = time.time()
@@ -278,23 +370,33 @@ class TrackFollower:
         return float(np.sqrt(np.mean(np.square(window)))) if window else 0.0
 
     def _pausing(self):
-        """The speaker has stopped for at least PAUSE_SECS (too short for the VAD to end the speech: 400 ms)."""
+        """The speaker has stopped for at least PAUSE_SECS (too short for the VAD to end the speech)."""
         since = getattr(self.vad, "temp_end", 0)          # VADIterator: where the current dip below threshold began
         return bool(since) and (getattr(self.vad, "current_sample", 0) - since) / asr.SAMPLE_RATE >= asr.PAUSE_SECS
 
-    def _emit(self, end_sample):
+    def _emit(self, end_sample, upto=None):
+        """The current line, up to end_sample (and chunk `upto`): in parts if it was joined from several."""
         if self.speech_start is None:
             return
-        audio = np.concatenate(self.speech) if self.speech else np.zeros(0, dtype=np.float32)
+        upto = len(self.speech) if upto is None else upto
+        pieces = None
+        if self.parts:
+            marks = self.parts + [(self.part_from, upto, self.part_start, end_sample)]
+            pieces = [(s / asr.SAMPLE_RATE, e / asr.SAMPLE_RATE, np.concatenate(self.speech[a:b]))
+                      for a, b, s, e in marks if b > a]
+            audio = np.concatenate([p[2] for p in pieces])
+        else:
+            audio = np.concatenate(self.speech[:upto]) if upto else np.zeros(0, dtype=np.float32)
         start = self.speech_start
-        self.speech, self.speech_start = [], None
+        self.speech, self.speech_start, self.parts, self.part_from = [], None, [], 0
         if len(audio) >= asr.SAMPLE_RATE * 0.3:
-            self.out_q.put((self.speaker, start, end_sample / asr.SAMPLE_RATE, audio))
+            item = (self.speaker, start, end_sample / asr.SAMPLE_RATE, audio)
+            self.out_q.put(item + (pieces,) if pieces else item)
 
     def poll(self):
         """Read whatever was appended since the last call. Returns True if the file grew."""
         if self.finished or not os.path.exists(self.path):
-            return False
+            return self._stalled()
         st = os.stat(self.path)
         if self.inode is None:
             self.inode = st.st_ino
@@ -303,10 +405,10 @@ class TrackFollower:
             return False
         size = st.st_size
         if size < self.offset:
-            return False                   # resumed past this track's end (Minutes pads the stems): wait
+            return self._stalled()         # resumed past this track's end (Minutes pads the stems): wait
         usable = (size - self.offset) // 2 * 2
         if usable <= 0:
-            return False
+            return self._stalled()
         with open(self.path, "rb") as f:
             f.seek(self.offset)
             raw = f.read(usable)
@@ -322,21 +424,104 @@ class TrackFollower:
             self.samples_read += VAD_CHUNK
             self.chunk_rms.append(asr.rms(chunk))
             event = self.vad(chunk)
+            self.vad_samples += VAD_CHUNK
             if event and "start" in event:
-                self.speech_start = chunk_start / asr.SAMPLE_RATE
-                self.speech = []
+                if self.held:
+                    end, chunks, part = self.held                  # the speaker went on: one line with the short
+                    self.joined, self.held = (end, chunks, len(self.speech), chunk_start, part), None   # one, if
+                else:                                                                                  # _settle
+                    self.speech_start = chunk_start / asr.SAMPLE_RATE                                  # agrees
+                    self.speech, self.after_cut = [], False
+                self.part_from, self.part_start = len(self.speech), chunk_start
             if self.speech_start is not None:
                 self.speech.append(chunk)
+                if self.joined:
+                    self._settle(final=False)
                 secs = self.samples_read / asr.SAMPLE_RATE - self.speech_start
-                if secs >= asr.MAX_SEGMENT_SECS or (secs >= asr.SOFT_SEGMENT_SECS and self._pausing()):
+                if self.held:
+                    if (self.samples_read - self.held[0]) / asr.SAMPLE_RATE >= self.join_gap_secs:
+                        self._emit_held()                  # no more speech: the short line on its own
+                elif secs >= asr.MAX_SEGMENT_SECS or (secs >= asr.SOFT_SEGMENT_SECS and self._pausing()):
+                    self._settle(final=True)
                     self._emit(self.samples_read)          # cut long speech, at a pause when there is one
-                    self.speech_start = self.samples_read / asr.SAMPLE_RATE
-            if event and "end" in event:
-                self._emit(self.samples_read)
+                    self.speech_start, self.part_start = self.samples_read / asr.SAMPLE_RATE, self.samples_read
+                    self.after_cut = True
+            if event and "end" in event and self.speech_start is not None:
+                self._settle(final=True)
+                stopped = self.samples_read - (self.vad_samples - event["end"])   # where the speech stopped
+                now, said = self.samples_read / asr.SAMPLE_RATE, stopped / asr.SAMPLE_RATE - self.speech_start
+                if VAD_PAD_SECS <= said < self.join_secs and not self.after_cut and (   # not the end of a long cut
+                        self.join_check is None or self.join_check(self.speech_start, now, None, now)):
+                    upto = max(self.part_from + 1, len(self.speech) - (self.samples_read - stopped) // VAD_CHUNK)
+                    self.held = (self.samples_read, len(self.speech),       # short: transcribed alone, it is often
+                                 (self.part_from, upto, self.part_start, stopped))   # misheard; wait for more
+                else:
+                    self._emit(self.samples_read)
         return True
 
+    def set_end_silence(self, ms):
+        """From now on a pause this long (ms) ends a line (the microphone: shorter in a room, several voices)."""
+        self.vad.min_silence_samples = asr.SAMPLE_RATE * ms / 1000
+
+    def _stalled(self):
+        """No new audio. A short line held for more speech goes out once join_gap_secs pass without the stem growing
+        (Minutes stopped writing it, or the call went quiet): never joined across the stall."""
+        if self.held and time.time() - self.last_growth >= self.join_gap_secs:
+            self._emit_held()
+        return False
+
+    def _settle(self, final):
+        """A short line joined with the speech after it: keep them one line, in parts, if join_check agrees; if it
+        says no, the short line goes out on its own and the speech after it carries on as a line of its own."""
+        if not self.joined:
+            return
+        first_end, chunks, second_at, second_start, part = self.joined
+        if self.join_check is not None:
+            ok = self.join_check(self.speech_start, first_end / asr.SAMPLE_RATE, second_start / asr.SAMPLE_RATE,
+                                 self.samples_read / asr.SAMPLE_RATE, final)
+            if ok is None and not final:
+                return                                     # asked again with the next chunk
+            if not ok:
+                second, part_from = self.speech[second_at:], self.part_from - second_at
+                self.joined = None
+                self.part_from, self.part_start = part[0], part[2]   # the short line as it was held
+                self._emit(first_end, chunks)
+                self.speech_start, self.speech = second_start / asr.SAMPLE_RATE, second
+                self.part_from, self.part_start = part_from, second_start
+                return
+        self.joined = None
+        self.parts.append(part)
+
+    def _emit_held(self):
+        """The short line waiting for more speech, without the silence read after it."""
+        end, chunks, _ = self.held
+        self.held = None
+        self._emit(end, chunks)
+
     def flush(self):
-        self._emit(self.samples_read)
+        self._settle(final=True)
+        if self.held:
+            self._emit_held()
+        else:
+            self._emit(self.samples_read)
+
+
+def track_followers(base, mic_silence_ms, out_q, vad_model=None):
+    """The microphone's and the call's TrackFollower. The call holds several voices: its lines end after
+    asr.SEVERAL_VOICES_SILENCE_MS and short ones are not joined (a line has one speaker), see asr.END_SILENCE_MS."""
+    vad_model = vad_model or (lambda: load_silero_vad(onnx=True))
+    cutting = {"voice": {"end_silence_ms": mic_silence_ms},
+               "system": {"end_silence_ms": asr.SEVERAL_VOICES_SILENCE_MS, "join_secs": 0}}
+    return [TrackFollower(f"{base}.{stem}.wav", speaker, vad_model(), out_q, **cutting[stem])
+            for stem, speaker in TRACKS]
+
+
+def read_tracks(mic, call, watch, mic_silence_ms):
+    """One look at both stems: whether either grew. The call first, as the microphone's joins ask how far it has been
+    read (MicJoin). The microphone's lines end as the mode is now, set before reading (a restart's backlog too): in a
+    room, several voices, asr.SEVERAL_VOICES_SILENCE_MS."""
+    mic.set_end_silence(mic_silence_ms if watch.now == "call" else asr.SEVERAL_VOICES_SILENCE_MS)
+    return any([call.poll(), mic.poll()])
 
 
 def recording_active(minutes_cli):
@@ -374,8 +559,8 @@ def main():
     pidfile.write_text(str(os.getpid()))
 
     work = queue.Queue()
-    followers = [TrackFollower(f"{base}.{stem}.wav", speaker, load_silero_vad(onnx=True), work)
-                 for stem, speaker in TRACKS]
+    mic_silence_ms = asr.END_SILENCE_MS
+    followers = track_followers(base, mic_silence_ms, work)
     # Restarted mid-meeting (the transcript already has rows): continue each track after its last
     # transcribed second instead of transcribing the whole meeting again into the notes. The tracks
     # differ in length (Minutes pads them independently), so each gets its own resume point.
@@ -389,6 +574,7 @@ def main():
             # Which stem a row came from: its track, or for rows written before tracks were recorded its speaker.
             track = {"voice": i18n.SELF, "system": i18n.OTHERS}[speakers.track_of(row)]
             resume_at[track] = max(resume_at.get(track, 0.0), float(row["end"]))
+            tr.follow(row.get("text", ""), speakers.track_of(row))   # [asr] language auto: each track's own
         except (ValueError, KeyError, TypeError):
             pass
 
@@ -431,6 +617,7 @@ def main():
     mode = {"warned_no_voiceprint": False}
     watch = ModeWatch(out_path, followers[0])
     log(f"mode: {watch.now}")
+    followers[0].join_check = MicJoin(watch, call)       # short lines joined only in a call, never with its echo
 
     def name_other(audio, row, out, vector=None):
         """Group one other participant's line by voice (A, B, C...) and write what goes with it."""
@@ -468,7 +655,8 @@ def main():
         with open(out_path, "a") as out:
             while not (done.is_set() and work.empty()):
                 try:
-                    speaker, start, end, audio = work.get(timeout=0.5)
+                    speaker, start, end, audio, *parts = work.get(timeout=0.5)
+                    parts = parts[0] if parts else None        # a line joined from parts (TrackFollower)
                 except queue.Empty:
                     continue
                 try:
@@ -491,28 +679,16 @@ def main():
                                 log(f"我 {start:.1f}-{end:.1f}s dropped (call echo, room)")
                                 continue
                     elif speaker == i18n.SELF:
-                        # Wait until the call track has caught up to this span, then drop call echo.
-                        wait_for_call(end)
-                        level = asr.rms(audio)
-                        score = voice.score(audio) if voice else None
-                        if score is not None:
-                            # Voiceprint first: echo only carries other people's voices, so a match is
-                            # the user even while they talk over the call, where the level rule would drop
-                            # them (in offline replays of call echo over the user's speech it kept far more of them).
-                            self_gate.levels.append(level)
-                            if score < voice_threshold:
-                                log(f"我 {start:.1f}-{end:.1f}s dropped (voiceprint {score:.2f} < {voice_threshold}: "
-                                    "not the user, or call echo)")
-                                continue
-                        elif asr.is_echo(level, call.rms_between(start, end)):
-                            log(f"我 {start:.1f}-{end:.1f}s dropped (call echo)")
+                        # A line joined from parts: each part checked on its own (a held part can be call echo, and
+                        # the pause between parts must not lower the level), the parts that pass transcribed together.
+                        kept = users_parts(parts or [(start, end, audio)], call, voice, voice_threshold, self_gate,
+                                           wait_for_call)
+                        if not kept:
                             continue
-                        elif not self_gate.accept(level):
-                            log(f"我 {start:.1f}-{end:.1f}s dropped (rms {level:.3f} < {self_gate.threshold():.3f}: "
-                                "likely someone near the mic)")
-                            continue
+                        if parts:
+                            start, end, audio = kept[0][0], kept[-1][1], np.concatenate([p[2] for p in kept])
                     t = time.time()
-                    seg = tr.transcribe_segment(audio, start, end)
+                    seg = tr.transcribe_segment(audio, start, end, track=track)
                     if seg.engine == "dropped" or not seg.text:
                         log(f"{speaker} {start:.1f}-{end:.1f}s dropped ({seg.note})")
                         continue
@@ -541,7 +717,7 @@ def main():
     last_memory_log = time.time()
     exit_code = 0
     while True:
-        grew = any([f.poll() for f in followers])
+        grew = read_tracks(followers[0], call, watch, mic_silence_ms)
         watch.check()                       # every switch, however busy the worker is
         now = time.time()
         if now - last_memory_log > MEMORY_LOG_SECS:

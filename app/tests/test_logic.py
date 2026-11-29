@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -88,6 +89,78 @@ class SimplifiedSpeech(unittest.TestCase):
         tr._fallback = FallbackUnavailable.Model("我们下周二上线")
         tr.primary = FallbackUnavailable.Model("哈哈哈哈哈哈哈哈哈哈")
         self.assertEqual(tr.transcribe_segment(audio, 0.0, 2.0).text, "我们下周二上线")
+
+
+class MeetingLanguage(unittest.TestCase):
+    """[asr] language: what the speech model is told the meeting is in."""
+
+    class Model:
+        """Says back the lines it is given, and records the language and context it was told."""
+
+        def __init__(self, lines):
+            self.lines, self.calls = list(lines), []
+
+        def generate(self, audio, language=None, max_tokens=None, **kw):
+            self.calls.append((language, kw.get("system_prompt")))
+            return type("R", (), {"text": self.lines.pop(0)})()
+
+    def transcriber(self, model, language, family="zh"):
+        tr = object.__new__(asr.Transcriber)
+        tr.family, tr.primary = family, model
+        tr._fallback, tr.fallback_error, tr._fallback_id = None, None, "x"
+        tr.set_language(language)
+        return tr
+
+    def run_lines(self, tr, n):
+        audio = np.zeros(asr.SAMPLE_RATE * 2, dtype=np.float32)
+        return [tr.transcribe_segment(audio, 0.0, 2.0) for _ in range(n)]
+
+    def test_auto_follows_the_language_of_the_recent_lines(self):
+        english = ["Can we ship it on Tuesday", "The tests are all green now", "OK", "Then we launch next week",
+                   "I will send the spec tomorrow"]
+        chinese = ["那我們週二上線", "測試都過了沒問題", "好那就這樣決定", "我明天寄規格", "規格裡有排程", "下週再來確認",
+                   "今天先這樣"]
+        model = self.Model(english + chinese)
+        tr = self.transcriber(model, "auto")
+        self.run_lines(tr, len(english) + len(chinese))
+        told = [c[0] for c in model.calls]
+        # Chinese first (the user's language); English from the line after three English lines ("OK" says nothing);
+        # back to Chinese once most of the last eight lines are Chinese again.
+        self.assertEqual(told[:4], ["Chinese"] * 4)
+        self.assertEqual(told[4:10], ["English"] * 6)
+        self.assertEqual(told[10:], ["Chinese"] * 2)
+        self.assertEqual(self.transcriber(self.Model([]), "auto", family="en").model_language, "English")
+
+    def test_each_track_follows_its_own_lines(self):
+        # The others talk English on the call; the user goes on in Chinese on the microphone.
+        lines = [("system", "Can we ship it on Tuesday"), ("system", "The tests are all green now"),
+                 ("system", "Then we launch next week"), ("voice", "好我這邊沒問題"), ("system", "Great see you then"),
+                 ("voice", "那我們週二上線")]
+        model = self.Model([text for _, text in lines])
+        tr = self.transcriber(model, "auto")
+        audio = np.zeros(asr.SAMPLE_RATE * 2, dtype=np.float32)
+        for track, _ in lines:
+            tr.transcribe_segment(audio, 0.0, 2.0, track=track)
+        self.assertEqual([c[0] for c in model.calls],
+                         ["Chinese", "Chinese", "Chinese", "Chinese", "English", "Chinese"])
+
+    def test_fixed_languages_never_follow(self):
+        for setting, told in (("zh", "Chinese"), ("en", "English")):
+            model = self.Model(["Can we ship it on Tuesday"] * 5)
+            self.run_lines(self.transcriber(model, setting), 5)
+            self.assertEqual({c[0] for c in model.calls}, {told}, setting)
+
+    def test_mixed_tells_the_model_to_keep_english_words(self):
+        model = self.Model(["這個 deadline 是 next Friday"] * 4)
+        self.run_lines(self.transcriber(model, "mixed"), 4)
+        self.assertEqual(set(model.calls), {("Chinese", asr.CONTEXT["mixed"])})
+        self.assertIn("英文", asr.CONTEXT["mixed"])
+        model = self.Model(["那我們週二上線"])
+        self.run_lines(self.transcriber(model, "auto"), 1)
+        self.assertEqual(model.calls, [("Chinese", None)])                    # no context outside "mixed"
+        self.assertEqual(self.transcriber(self.Model([]), "klingon").meeting_language, "auto")
+        import config
+        self.assertEqual(asr.MEETING_LANGUAGES, config.MEETING_LANGUAGES)    # one list (the eval checks config's)
 
 
 class AsrGuards(unittest.TestCase):
@@ -514,6 +587,8 @@ class MinutesConfig(unittest.TestCase):
                 self.assertIn('language = "zh"', text)
                 self.assertIn("keep_after_summary = true   # user", text)
                 self.assertIn("recording_sidecar = false", text)              # our live transcription instead
+                # Minutes' own "processing complete" banner: the engine announces every meeting file (G-08).
+                self.assertIs(tomllib.loads(text)["notifications"]["completion_enabled"], False)
                 self.assertEqual(setup_minutes.BACKUP.read_text(), original)
                 config.load = lambda: {"user": {"language": "en"}, "asr": {"live": False}}
                 setup_minutes.main()                                          # mic and language back to default
@@ -555,8 +630,17 @@ class MinutesConfig(unittest.TestCase):
                 self.assertIn('model = "small"', text)
                 self.assertIn('language = "zh"', text)                        # the rest as the user has it
                 self.assertIn('[summarization]\nengine = "none"', text)
+                # Minutes' own "processing complete" notice is off: ours says it, and keeps to do not disturb (G-08).
+                self.assertIs(tomllib.loads(text)["notifications"]["completion_enabled"], False)
                 self.assertIn('model = "large-v3"', setup_minutes.MINUTES_CONFIG.read_text())   # theirs untouched
+                self.assertNotIn("notifications", setup_minutes.MINUTES_CONFIG.read_text())
                 config.load = lambda: {"asr": {"live": False}}              # Minutes' transcript is the record
+                out.unlink()
+                self.assertTrue(setup_minutes.recording_config(out))          # its own pass, as the user has it
+                self.assertIn('model = "large-v3"', out.read_text())
+                self.assertNotIn("[summarization]", out.read_text())
+                self.assertIs(tomllib.loads(out.read_text())["notifications"]["completion_enabled"], False)
+                setup_minutes.MINUTES_CONFIG.write_text("[transcription\n")      # cannot be read: nothing written
                 out.unlink()
                 self.assertFalse(setup_minutes.recording_config(out))
                 self.assertFalse(out.exists())

@@ -110,6 +110,61 @@ final class EngineStatusTests: XCTestCase {
         XCTAssertEqual(RecordingBar.elapsed(since: 0, now: 50), "")
     }
 
+    func testDoNotDisturbFieldsDecode() throws {
+        // G-08: whether notifications are off now, why, the mode and the manual switch (app/lib/dnd.py status()).
+        let s = try decode("""
+        {"dnd": true, "dnd_why": "sharing", "dnd_mode": "auto", "dnd_manual": false,
+         "dnd_detail": "Google Chrome: meet.google.com is sharing your screen."}
+        """)
+        XCTAssertTrue(s.dnd)
+        XCTAssertEqual(s.dnd_why, "sharing")
+        XCTAssertEqual(s.dnd_mode, "auto")
+        XCTAssertFalse(s.dnd_manual)
+        XCTAssertEqual(s.dnd_detail, "Google Chrome: meet.google.com is sharing your screen.")
+        let old = try decode("{}")                                   // an engine from before G-08
+        XCTAssertFalse(old.dnd)
+        XCTAssertEqual(old.dnd_mode, "auto")
+        XCTAssertNotEqual(try decode(#"{"dnd_manual": true}"#), old)
+    }
+
+    func testTheDoNotDisturbBar() throws {
+        // Auto: a sign while a situation turned the notifications off, no switch.
+        XCTAssertEqual(DoNotDisturb.bar(try decode(#"{"dnd": true, "dnd_why": "room", "dnd_mode": "auto"}"#)),
+                       DoNotDisturb.Bar(label: "dnd_active", reason: "dnd_why_room", switchTitle: nil, command: nil))
+        XCTAssertEqual(DoNotDisturb.bar(try decode(#"{"dnd": false, "dnd_mode": "auto"}"#)),
+                       DoNotDisturb.Bar(label: nil, reason: nil, switchTitle: nil, command: nil))
+        // Manual: the one-click switch, both ways.
+        XCTAssertEqual(DoNotDisturb.bar(try decode(#"{"dnd_mode": "manual"}"#)),
+                       DoNotDisturb.Bar(label: nil, reason: nil, switchTitle: "dnd_turn_on", command: "dnd_on"))
+        XCTAssertEqual(DoNotDisturb.bar(try decode(#"{"dnd": true, "dnd_why": "manual", "dnd_mode": "manual", "dnd_manual": true}"#)),
+                       DoNotDisturb.Bar(label: "dnd_active", reason: "dnd_why_manual", switchTitle: "dnd_turn_off",
+                                        command: "dnd_off"))
+    }
+
+    func testEveryDoNotDisturbChoiceHasAText() {
+        // Settings lists every situation and every category; each needs its words in every language.
+        XCTAssertEqual(DoNotDisturb.situations, ["sharing", "room", "presenting"])
+        XCTAssertEqual(DoNotDisturb.categories.count, 12)
+        for lang in ["zh", "zh-hans", "en"] {
+            L.language = lang
+            for key in DoNotDisturb.situations.map({ "s_dnd_when_" + $0 }) + DoNotDisturb.categories.map(DoNotDisturb.label)
+                + ["dnd_why_manual", "dnd_why_sharing", "dnd_why_presenting", "dnd_why_room", "dnd_active",
+                   "dnd_turn_on", "dnd_turn_off", "dnd_short"] {
+                XCTAssertNotEqual(L.t(key), key, "\(lang): \(key)")
+            }
+        }
+        L.language = "en"
+    }
+
+    func testTheDetectionNoteNamesLiveTranscription() {
+        // The capture that tells sharing runs with the live transcript: Settings must say so, as the docs do.
+        for lang in ["zh", "zh-hans", "en"] {
+            L.language = lang
+            XCTAssertTrue(L.t("s_dnd_detect_note").contains("[asr] live"), lang)
+        }
+        L.language = "en"
+    }
+
     func testNonObjectFails() {
         XCTAssertThrowsError(try decode("[]"))
         XCTAssertThrowsError(try decode("not json"))

@@ -48,7 +48,10 @@ STRINGS = {
         "colon": "：",
         "title_sep": "｜",
         "n_claude_missing": "找不到 Claude Code（claude 指令）。請安裝 Claude Code，或在設定檔 [paths] claude_cli 指定路徑。",
-        "n_claude_signed_out": "Claude Code 尚未登入。請在終端機執行 claude auth login，用你自己的 Claude 帳號（訂閱或 Console API）登入。",
+        "n_claude_signed_out": "Claude Code 尚未登入或登入已過期。請在終端機執行 claude auth login，或到設定貼上長期權杖（終端機執行 claude setup-token 取得，一年有效）。",
+        "n_claude_token_rejected": "設定裡的 Claude 長期權杖無效或已過期。請在終端機執行 claude setup-token 取得新的，到設定重新貼上。",
+        "n_claude_env_token_rejected": "環境變數 CLAUDE_CODE_OAUTH_TOKEN 的 Claude 權杖無效或已過期。請更新或移除它，或到設定貼上長期權杖（終端機執行 claude setup-token 取得）。",
+        "n_claude_keychain_locked": "鑰匙圈鎖定或沒有回應，讀不到設定裡的 Claude 長期權杖。請解鎖「登入」鑰匙圈（登出再登入，或在「鑰匙圈存取」解鎖）。",
         "n_llm_no_url": "還沒設定模型服務的網址。請在設定檔 [llm] 填 base_url，或把 provider 改回 \"claude\"。",
         "n_llm_no_model": "還沒設定要用的模型名稱。請在設定檔 [llm] 填 model。",
         "n_llm_rejected": "模型服務拒絕了金鑰。請到「設定」重新填金鑰。",
@@ -60,6 +63,7 @@ STRINGS = {
         "n_asr_missing": "目前語言的語音模型還沒安裝（{model}）：到「設定」精靈按「開始安裝」",
         "n_live_asr_stopped": "⚠️ 即時轉錄停止",
         "n_live_asr_stopped_body": "即時筆記暫停，會後的逐字稿不受影響；詳見 live_transcriber.log",
+        "n_no_live_audio_body": "沒有聲音傳到即時轉錄（Minutes 還在錄，會後的逐字稿不受影響）；詳見 autopilot.log",
         "n_screen_denied": "⚠️ 畫面擷取沒有權限",
         "n_screen_denied_body": "請在「螢幕與系統錄音」打開 claude-meeting Screen（有些 Mac 列為 MeetingCopilotScreen）；暫時改用 Minutes 的截圖",
         "n_mode_call": "📞 改成通話模式",
@@ -84,8 +88,14 @@ STRINGS = {
         "n_recording_failed_body": "{title}：{reason}（60 秒後重試）",
         "n_recording_stopped": "⏹️ 已停止錄音",
         "n_stop_failed": "停止錄音失敗，會再試一次",
+        "n_stop_dropped": "⏹️ 沒有可停止的錄音",
+        "n_start_not_now": "⏺️ 沒有開始新的錄音",
+        "n_start_not_now_body": "Minutes 可能還在錄剛才的會議（或沒有回應），所以沒有再開始一段；稍後可以再按一次",
+        "n_stop_dropped_body": "{title}：按下停止時錄音已在 Minutes 停下，之後沒有再出現（或已開始另一段），沒有停止任何錄音",
         "n_recording_stopped_body": "{title}：通話結束，開始整理逐字稿與摘要",
         "n_minutes_done": "📝 會議紀錄完成",
+        "n_minutes_no_summary": "📝 會議已錄好，但摘要沒寫成",
+        "n_minutes_no_summary_body": "{name}：{problem}",
     },
     "en": {
         "user_fallback": "the user",
@@ -117,7 +127,10 @@ STRINGS = {
         "colon": ": ",
         "title_sep": " · ",
         "n_claude_missing": "Claude Code (the claude command) was not found. Install Claude Code, or set [paths] claude_cli in the config.",
-        "n_claude_signed_out": "Claude Code is not signed in. Run claude auth login in Terminal with your own Claude account (subscription or Console API).",
+        "n_claude_signed_out": "Claude Code is not signed in, or its sign-in expired. Run claude auth login in Terminal, or paste a long-lived token in Settings (run claude setup-token in Terminal; it lasts a year).",
+        "n_claude_token_rejected": "The long-lived Claude token in Settings is not valid or has expired. Run claude setup-token in Terminal for a new one and paste it in Settings again.",
+        "n_claude_env_token_rejected": "The Claude token in the CLAUDE_CODE_OAUTH_TOKEN environment variable is not valid or has expired. Update or remove it, or paste a long-lived token in Settings (run claude setup-token in Terminal).",
+        "n_claude_keychain_locked": "The keychain is locked or does not answer, so the long-lived Claude token in Settings cannot be read. Unlock the login keychain (sign out and in again, or unlock it in Keychain Access).",
         "n_llm_no_url": "The model service has no address yet. Set base_url under [llm] in the config, or set provider back to \"claude\".",
         "n_llm_no_model": "No model is named yet. Set model under [llm] in the config.",
         "n_llm_rejected": "The model service refused the key. Enter the key again in Settings.",
@@ -129,6 +142,7 @@ STRINGS = {
         "n_asr_missing": "The speech model for this language is not installed ({model}): press Install in Setup",
         "n_live_asr_stopped": "⚠️ Live transcription stopped",
         "n_live_asr_stopped_body": "Live notes paused; the transcript after the meeting is not affected. See live_transcriber.log",
+        "n_no_live_audio_body": "No audio is reaching the live transcript (Minutes is still recording; the transcript after the meeting is not affected). See autopilot.log",
         "n_screen_denied": "⚠️ No permission to capture the screen",
         "n_screen_denied_body": "Turn on claude-meeting Screen (listed as MeetingCopilotScreen on some Macs) in Screen & System Audio Recording; using Minutes' screenshots for now",
         "n_mode_call": "📞 Switched to call mode",
@@ -153,8 +167,16 @@ STRINGS = {
         "n_recording_failed_body": "{title}: {reason} (retrying in 60 s)",
         "n_recording_stopped": "⏹️ Recording stopped",
         "n_stop_failed": "Could not stop the recording; trying again",
+        "n_stop_dropped": "⏹️ No recording to stop",
+        "n_start_not_now": "⏺️ No new recording started",
+        "n_start_not_now_body": "Minutes may still be recording the last meeting (or did not answer), so another was "
+                                "not started; you can press Start again in a moment",
+        "n_stop_dropped_body": "{title}: it had stopped in Minutes when you pressed Stop and did not come back (or "
+                               "another recording began); nothing was stopped",
         "n_recording_stopped_body": "{title}: the call ended; writing the transcript and summary",
         "n_minutes_done": "📝 Meeting notes ready",
+        "n_minutes_no_summary": "📝 Meeting recorded; the summary could not be written",
+        "n_minutes_no_summary_body": "{name}: {problem}",
     },
 }
 
@@ -196,7 +218,7 @@ ANALYSIS_PROMPT = {
 {{"summary": "新內容的一到兩句摘要（沒有新重點就空字串）",
  "items": [{{"type": "mention|my_todo|question_to_me|decision|deadline|risk|other_todo", "text": "一句話", "owner": "誰"}}],
  "answers": [{{"question": "問題或名詞", "answer": "兩三句解釋"}}]}}
-
+{bilingual}
 已經提醒過：
 {already}
 
@@ -244,7 +266,7 @@ Output exactly one JSON object, nothing else, no code fence:
 {{"summary": "one or two sentences on the new content (empty string if nothing new)",
  "items": [{{"type": "mention|my_todo|question_to_me|decision|deadline|risk|other_todo", "text": "one sentence", "owner": "who"}}],
  "answers": [{{"question": "question or term", "answer": "two or three sentences"}}]}}
-
+{bilingual}
 Already reminded:
 {already}
 
@@ -405,6 +427,156 @@ Answer: {answer}
 
 VERIFY_LABEL = {"zh": "🔎 查證補充", "en": "🔎 Checked"}
 
+# ---- Two languages ([bilingual]) -------------------------------------------------------------------------------
+# Bilingual features work between Chinese and English, the App's languages. The names the prompts use for them:
+LANGUAGE_NAMES = {
+    "zh": {"zh-TW": "繁體中文（台灣）", "zh-CN": "簡體中文", "zh": "中文", "en": "英文"},
+    "en": {"zh-TW": "Traditional Chinese (Taiwan)", "zh-CN": "Simplified Chinese", "zh": "Chinese", "en": "English"},
+    # By hand: the mainland names, and "Traditional Chinese" is the one text where 繁体 belongs (HANS_TABLES are
+    # checked for Taiwan usage).
+    "zh-hans": {"zh-TW": "繁体中文", "zh-CN": "简体中文", "zh": "中文", "en": "英语"},
+}
+SECOND_LANGUAGES = ("en", "zh-TW", "zh-CN")      # [bilingual] second_language, besides "auto"
+
+# Said after the trigger line when it was said in another language than the user's: an answer to read out in the
+# language the question was asked in (the model tells which), then the same in the user's language (the gloss), each
+# gloss line starting with "> " so the App can show the two apart.
+BILINGUAL_ANSWER_HINT = {
+    "zh": "（觸發句不是用{own}說的：第四行起的回答分兩段。先用觸發句的語言寫可以直接照著念的回答，口語、短句；"
+          "接著用{own}寫同樣意思的對照，對照的每一行都以「> 」開頭，讓 {name} 知道自己在說什麼。第三行重述的問題仍用{own}。）\n",
+    "en": "(The trigger line was not said in {own}: from the fourth line, answer in two parts. First the answer in the "
+          "language the question was asked in, in spoken style and short sentences, ready to read out; then the same "
+          "meaning in {own}, every line of it starting with \"> \", so {name} knows what they are saying. The "
+          "restated question on the third line stays in {own}.)\n",
+}
+
+# Added to the periodic analysis prompt: every summary, item and explanation once more in the second language.
+BILINGUAL_NOTES = {
+    "zh": """
+雙語：summary、items 的每一項、answers 的每一則，都另外用{second}寫一次同樣的內容，放在 "summary_second" 與每項的 "second" 欄位
+（answers 的 second 是 answer 的{second}版本）；原本的欄位仍照上面的規則用{own}寫。例如：
+{{"summary": "…", "summary_second": "…", "items": [{{"type": "decision", "text": "…", "owner": "", "second": "…"}}],
+ "answers": [{{"question": "…", "answer": "…", "second": "…"}}]}}
+""",
+    "en": """
+Two languages: write the summary, every item and every explanation once more in {second}, in "summary_second" and in
+each one's "second" field (an answer's second is its answer in {second}); the other fields stay in {own} as above. E.g.
+{{"summary": "…", "summary_second": "…", "items": [{{"type": "decision", "text": "…", "owner": "", "second": "…"}}],
+ "answers": [{{"question": "…", "answer": "…", "second": "…"}}]}}
+""",
+}
+
+# URGENT_PROMPT's one rule on the answer's language, and what it says instead when BILINGUAL_ANSWER_HINT is added
+# (one rule, not two that disagree).
+ANSWER_LANGUAGE = {"zh": "第四行起寫回答。用台灣繁體中文，", "en": "From the fourth line: the answer, in English;"}
+TWO_LANGUAGE_ANSWER = {"zh": "第四行起照最後的說明用兩種語言寫回答，",
+                       "en": "From the fourth line: the answer, in the two languages given at the end;"}
+
+# Live subtitles: the other participants' lines in another language, a few at a time, by the fast model.
+TRANSLATE_PROMPT = {
+    "zh": """你在即時會議中幫 {name} 把其他與會者說的話翻成字幕。
+逐字稿來自語音辨識，可能有錯字或同音字，也可能被切成半句：請依前後文理解，翻出最可能的意思，不要加解釋。
+人名、產品名、專有名詞與程式碼照原文保留。
+
+請把「要翻譯」裡的每一行逐句翻譯成{target}。每行輸出「#行號 譯文」，例如「#2 我們下週二上線」；聽不出意思的行就略過。不要其他文字。
+
+先前內容：
+{context}
+
+要翻譯：
+{new}
+""",
+    "en": """You turn what the other participants say into subtitles for {name} in a live meeting.
+The transcript comes from speech recognition and may contain misheard words or half sentences: read it in context and
+translate the most likely meaning, without explanations. Keep names, product names, terms and code as written.
+
+Translate each numbered line under "To translate" into {target}. Output one line "#number translation" per line, e.g.
+"#2 We go live next Tuesday"; skip a line that cannot be understood. Nothing else.
+
+Earlier:
+{context}
+
+To translate:
+{new}
+""",
+}
+# Starts a translation in the live notes: "HH:MM:SS speaker｜↳ text" under the line with the same time and speaker,
+# and "  ↳ text" under an item, an explanation or the summary (the same in the second language).
+SECOND_MARK = "↳"
+# Ends the heading of an answer asked for in two languages: its last "> " lines are the gloss (a one-language
+# answer may quote a line the same way).
+GLOSS_MARK = "⇄"
+
+KANA = re.compile(r"[ぁ-ゖァ-ヺ]")   # not ・ or ー, which Chinese uses in names too (麥可・喬丹)
+HANGUL = re.compile(r"[가-힯ᄀ-ᇿ]")
+HAN = re.compile(r"[㐀-鿿豈-﫿]")
+LATIN = "A-Za-zÀ-ÖØ-öø-ɏḀ-ỿ"    # with accented letters
+LATIN_WORD = re.compile(rf"[{LATIN}]+(?:['’][{LATIN}]+)?")
+
+
+def text_language(text):
+    """Which side of Chinese / English a line is on, from its characters alone (no model call): "zh" (Chinese
+    characters), "en" (Latin letters, whatever language they write), "other" (kana, hangul or another script: a
+    language that is neither) or "" (nothing to tell by). A line mixing Chinese and English counts as Chinese unless
+    it has clearly more English words than Chinese characters: a Taiwanese tech meeting says "這 PR 的 CI pipeline
+    failed 了嗎", a Chinese sentence with English words in it."""
+    text = text or ""
+    kana, hangul = len(KANA.findall(text)), len(HANGUL.findall(text))
+    han, words = len(HAN.findall(text)), len(LATIN_WORD.findall(text))
+    if kana or (hangul and hangul >= han and hangul >= words):   # Chinese has no kana (・ and ー are not counted)
+        return "other"
+    if not han and not words:
+        letters = sum(1 for c in text if c.isalpha())             # another script (Cyrillic, Thai...)
+        return "other" if letters >= 2 else ""
+    return "zh" if han * 1.5 >= words else "en"
+
+
+def majority_language(texts):
+    """The language most of these lines are in (text_language of each; "" when none can be told)."""
+    from collections import Counter
+    votes = Counter(spoken for spoken in map(text_language, texts) if spoken)
+    return votes.most_common(1)[0][0] if votes else ""
+
+
+def text_size(text):
+    """Chinese characters plus words: how much a line says (kana and hangul count as characters)."""
+    text = text or ""
+    return sum(len(r.findall(text)) for r in (HAN, LATIN_WORD, KANA, HANGUL))
+
+
+def base(language):
+    """"zh" for any Chinese ("zh-TW", "zh-CN", "zh-hans"...), else the code before its region ("en-US" -> "en")."""
+    return (language or "").lower().replace("_", "-").split("-")[0]
+
+
+def own_language(language_family):
+    """The user's language, which the App's texts and the notes are in, as a [bilingual] code: "zh-TW", "zh-CN"
+    or "en"."""
+    return {"zh": "zh-TW", HANS: "zh-CN"}.get(language_family, "en")
+
+
+def language_name(code, language_family):
+    """How the prompts of this family name "zh-TW", "zh-CN", "zh" or "en" ("英文", "Traditional Chinese (Taiwan)")."""
+    names = LANGUAGE_NAMES[language_family]
+    return names.get(code) or names.get(base(code)) or code
+
+
+def second_language(setting, language_family):
+    """The notes' second language: the other one of Chinese and English. English for a Chinese user, Traditional
+    Chinese for an English one; [bilingual] second_language set by hand ("en", "zh-TW", "zh-CN") picks it, the
+    user's other Chinese script too (简体 for a 繁體 user). Its own language, or anything else, counts as auto."""
+    own = own_language(language_family)
+    if setting in SECOND_LANGUAGES and setting != own:
+        return setting
+    return "en" if base(own) == "zh" else "zh-TW"
+
+
+def chosen_by_hand(setting, language_family):
+    """Was the second language set by hand (to another language than the user's own)? Then the notes get it in
+    every meeting, not only in one held in another language."""
+    return setting in SECOND_LANGUAGES and setting != own_language(language_family)
+
+
 HANS = "zh-hans"
 # After OpenCC's Taiwan-to-mainland conversion (tw2sp): what it gets wrong for these texts, and what only made
 # sense in Traditional Chinese. Checked by hand on every text; test_i18n keeps the result clean.
@@ -429,12 +601,14 @@ HANS_FIXES = (
     ("是依声音分出", "是按声音分出"), ("第二行依第一行", "第二行按第一行"), ("依会议上下文", "根据会议上下文"),
     ("请依语义理解", "请按语义理解"), ("拷贝", "复制"), ("安装档", "安装包"),
     ("本机", "本地"), ("网址", "地址"), ("选填", "可选"),
+    ("分享画面", "共享屏幕"), ("全屏幕播放", "全屏播放"),               # do not disturb (G-08)
     ("「设置」向导", "「设置向导」"),                          # 「設定」精靈 is one name: the setup guide
     ("「", "“"), ("」", "”"), ("『", "‘"), ("』", "’"),                   # last: the fixes above match 「」
 )
 # The tables that have a Simplified version, written from their Traditional one ("zh") when this module loads.
 HANS_TABLES = ("STRINGS", "DETAIL", "KINDS", "ANALYSIS_PROMPT", "URGENT_PROMPT", "JUDGED_HINT", "PREVIOUS_HINT",
-               "WINDOW_PROMPT", "VERIFY_PROMPT", "VERIFY_LABEL")
+               "WINDOW_PROMPT", "VERIFY_PROMPT", "VERIFY_LABEL", "BILINGUAL_ANSWER_HINT", "BILINGUAL_NOTES",
+               "TRANSLATE_PROMPT", "ANSWER_LANGUAGE", "TWO_LANGUAGE_ANSWER")
 _TO_HANS = _FOLD = None
 
 

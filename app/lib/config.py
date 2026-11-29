@@ -125,6 +125,33 @@ def language_family(cfg):
     return i18n.family(cfg.get("user", {}).get("language") or i18n.macos_language())
 
 
+BILINGUAL = {"second_language": "auto", "answers": True, "subtitles": True, "notes": True}
+
+
+def bilingual(cfg):
+    """[bilingual]: the second language ("auto" or a language code) and which of the three parts are on."""
+    section = cfg.get("bilingual", {})
+    if not isinstance(section, dict):             # "bilingual = false": not a table; the defaults, never a crash
+        section = {}
+    out = {k: section.get(k, v) if isinstance(section.get(k, v), type(v)) else v for k, v in BILINGUAL.items()}
+    # As the App's Settings reads it (Bilingual.secondLanguage): "en", "zh-TW" or "zh-CN" in any case ("zh_CN"), and
+    # anything else is auto (the feature works between Chinese and English).
+    import i18n
+    value = str(out["second_language"]).strip().replace("_", "-").lower()
+    known = {code.lower(): code for code in i18n.SECOND_LANGUAGES}
+    out["second_language"] = known.get(value, "auto")
+    return out
+
+
+MEETING_LANGUAGES = ("auto", "zh", "en", "mixed")   # [asr] language (asr.MODEL_LANGUAGE says what each does)
+
+
+def meeting_language(cfg):
+    """[asr] language: the meeting's spoken language for speech recognition, one of MEETING_LANGUAGES."""
+    value = str(cfg.get("asr", {}).get("language") or "auto").strip().lower()
+    return value if value in MEETING_LANGUAGES else "auto"
+
+
 def asr_model(cfg, key):
     """A local model path, the installer's MLX 8-bit conversion in app/models/, or a Hugging Face id."""
     value = cfg.get("asr", {}).get(key, "")

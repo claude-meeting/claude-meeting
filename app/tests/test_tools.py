@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -284,6 +285,51 @@ class ConfigCliAndSmallTools(ToolBase):
         run("set-key", stdin="")
         self.assertFalse(key_file.exists())
 
+    def test_the_long_lived_claude_token(self):
+        cli = [PY, str(APP / "tools" / "config_cli.py")]
+
+        def run(*args, stdin=None):
+            r = subprocess.run([*cli, *args], input=stdin, env=self.env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return json.loads(r.stdout.splitlines()[-1])
+
+        store = self.sb.fake / "keychain-token"
+        self.assertFalse(run("get")["claude_token_set"])
+        self.assertEqual(run("set-claude-token", stdin="not a token\n"), {"ok": False, "error": "not_a_token"})
+        self.assertFalse(store.exists())
+        token = "sk-ant-oat01-" + "x" * 40
+        self.sb.flag("keychain-add-fails")                                    # refused, with exit 0 and no "error"
+        self.assertEqual(run("set-claude-token", stdin=token + "\n"), {"ok": False, "error": "keychain"})
+        self.assertFalse(store.exists())
+        self.sb.flag("keychain-add-fails", False)
+        mark = self.sb.home / ".config" / "meeting-copilot" / "claude-token-saved"
+        self.assertFalse(mark.exists())
+        wrapped = token[:30] + "\n  " + token[30:] + "\n"                     # copied from a narrow terminal
+        self.assertEqual(run("set-claude-token", stdin=wrapped), {"ok": True})
+        self.assertEqual(store.read_text().strip(), token)                    # in the (fake) keychain, one line
+        self.assertTrue(mark.exists())                                        # known saved, if it locks later
+        self.sb.flag("keychain-locked")                                       # it locks
+        self.assertTrue(run("get")["claude_token_set"])                       # still shown as saved
+        self.assertEqual(run("llm-test"), {"ok": False, "error": "keychain_locked"})   # not Claude Code's sign-in
+        self.sb.flag("keychain-locked", False)
+        self.assertNotIn(token, (self.sb.fake / "calls.log").read_text())     # never an argument
+        got = run("get")
+        self.assertTrue(got["claude_token_set"])
+        self.assertNotIn(token, json.dumps(got))                              # never handed back
+        self.sb.flag("probe-delay", text="1")
+        self.assertEqual(run("llm-test")["ok"], True)                         # the saved token works
+        self.assertTrue((self.sb.fake / "probe-done").exists())               # its check ended first: none outlives it
+        self.sb.flag("probe-delay", False)
+        self.sb.flag("token-rejected")
+        self.assertEqual(run("llm-test", "--claude-token-stdin", stdin="sk-ant-oat01-" + "y" * 40),
+                         {"ok": False, "error": "token_rejected"})            # the typed one, not saved yet
+        self.sb.flag("token-rejected", False)
+        typed = "sk-ant-oat01-" + "y" * 20 + "\n " + "y" * 20                   # typed in Settings, wrapped
+        self.assertEqual(run("llm-test", "--claude-token-stdin", stdin=typed)["ok"], True)
+        self.assertEqual(run("clear-claude-token"), {"ok": True})
+        self.assertFalse(run("get")["claude_token_set"])
+        self.assertFalse(mark.exists())
+
     def test_copilot_known_and_name(self):
         known = self.sb.home / "known.txt"
         r = subprocess.run([str(APP / "bin" / "copilot-known"), "gRPC", "Kubernetes"], env=self.env,
@@ -436,6 +482,21 @@ class WatchDownload(unittest.TestCase):
                 return True
             return False
         self.assertTrue(self.sb.wait_for(gone, timeout=10), f"process {pid} still runs")
+
+
+class CodeSwitchEval(unittest.TestCase):
+    def test_an_unknown_meeting_language_is_refused_before_anything_runs(self):
+        # A mistyped mode would run "auto" under another name (asr.Transcriber.set_language). It is refused before
+        # anything heavy is imported: pyarrow (an extra install for this tool only), numpy, the models; here none
+        # of them can be imported at all.
+        blocked = Path(tempfile.mkdtemp())
+        for name in ("pyarrow", "numpy", "opencc", "soundfile", "mlx", "mlx_audio"):
+            (blocked / f"{name}.py").write_text(f"raise ImportError('{name} is not installed')\n")
+        env = {**os.environ, "PYTHONPATH": str(blocked)}
+        r = subprocess.run([sys.executable, "-S", str(APP / "eval" / "asr_codeswitch_eval.py"), "/nonexistent.parquet",
+                            "--meeting-language", "zh,mixd"], capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(r.returncode, 2, r.stderr[-500:])
+        self.assertIn("unknown --meeting-language mixd", r.stderr)
 
 
 if __name__ == "__main__":

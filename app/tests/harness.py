@@ -22,7 +22,7 @@ APP = TESTS.parent
 FAKES_BIN = TESTS / "fakes" / "bin"
 FAKES_PY = TESTS / "fakes" / "pymods"
 FIXTURES = TESTS / "fixtures"
-ENGINE_MODULES = ("config", "control", "i18n", "llm", "realtime", "speakers", "screen", "screen_speakers", "text", "asr", "voiceprint",
+ENGINE_MODULES = ("config", "control", "dnd", "i18n", "llm", "realtime", "speakers", "screen", "screen_speakers", "text", "asr", "voiceprint",
                   "tomledit", "autopilot", "live_transcriber", "retention", "screen_video", "setup_minutes",
                   "minutes_record")
 
@@ -70,6 +70,11 @@ people_file = "{people}"
 [privacy]
 consent_reminder = {consent}
 store_voiceprints = true
+
+[notify]
+# The fakes show no screen: no sharing.json comes, and a recording's first notices would wait for one (lib/dnd.py
+# FIRST_READING_SECS). tests/test_dnd.py turns sharing and presenting on where it tests them.
+dnd_auto_when = {dnd_auto_when}
 {extra}
 """
 
@@ -82,6 +87,7 @@ class FakeClock:
         self.t = start or time.time()
         self.real_sleep = 0.002        # let fake subprocesses and threads make progress
         self.events = []               # (when, action): changes in the middle of one run of main()
+        self.mirrors = []              # files that hold the time, for fakes that run as other processes
 
     def at(self, secs, action):
         """Run `action` once the clock is `secs` past now: main()'s own state lasts only one run."""
@@ -90,8 +96,16 @@ class FakeClock:
     def time(self):
         return self.t
 
+    def mirror(self, path):
+        """Keep `path` holding the fake time (the fake Minutes reads it for `duration_secs`)."""
+        if path not in self.mirrors:
+            self.mirrors.append(path)
+        Path(path).write_text(repr(self.t))
+
     def sleep(self, secs):
         self.t += secs
+        for path in self.mirrors:
+            Path(path).write_text(repr(self.t))
         for event in [e for e in self.events if e[0] <= self.t]:
             self.events.remove(event)
             event[1]()
@@ -106,7 +120,7 @@ class FakeClock:
 
 class Sandbox:
     def __init__(self, language="zh", start_after=4, stop_after=6, tick_secs=5, screen=True, consent=False,
-                 web_verify=False, extra=""):
+                 web_verify=False, extra="", dnd_auto_when=("room",)):
         self.root = Path(tempfile.mkdtemp(prefix="mc-test-"))
         self.home = self.root / "home"
         self.state = self.root / "state"
@@ -121,9 +135,11 @@ class Sandbox:
         (self.minutes_app / "Contents" / "MacOS" / "minutes").symlink_to(FAKES_BIN / "minutes")
         self.people = self.home / ".config" / "meeting-copilot" / "people.json"
         self.write_config(language=language, start_after=start_after, stop_after=stop_after, tick_secs=tick_secs,
-                          screen=screen, consent=consent, web_verify=web_verify, extra=extra)
+                          screen=screen, consent=consent, web_verify=web_verify, extra=extra,
+                          dnd_auto_when=dnd_auto_when)
         self.env = {
-            **{k: v for k, v in os.environ.items() if not k.startswith("MEETING_COPILOT")},
+            **{k: v for k, v in os.environ.items()       # never the developer's own Claude token either
+               if not k.startswith("MEETING_COPILOT") and k != "CLAUDE_CODE_OAUTH_TOKEN"},
             "HOME": str(self.home),
             "MEETING_COPILOT_CONFIG": str(self.config_path),
             "MEETING_COPILOT_STATE": str(self.state),
@@ -140,10 +156,11 @@ class Sandbox:
     # ---------------------------------------------------------------- configuration
     def write_config(self, **kw):
         values = dict(language="zh", start_after=4, stop_after=6, tick_secs=5, screen=True, consent=False,
-                      web_verify=False, extra="")
+                      web_verify=False, extra="", dnd_auto_when=("room",))
         values.update(kw)
         text = DEFAULT_CONFIG.format(
             meetings=self.meetings, minutes_app=self.minutes_app, claude=FAKES_BIN / "claude", people=self.people,
+            dnd_auto_when=json.dumps(list(values["dnd_auto_when"])),
             screen=str(values["screen"]).lower(), consent=str(values["consent"]).lower(),
             web_verify=str(values["web_verify"]).lower(), **{k: values[k] for k in
                                                               ("language", "start_after", "stop_after", "tick_secs",
@@ -266,6 +283,7 @@ class Sandbox:
     # ---------------------------------------------------------------- running the engine
     def apply_env(self):
         os.environ.update(self.env)
+        os.environ.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
         hub = sys.modules.get("huggingface_hub.constants")
         if hub is not None:                    # imported earlier: it read the cache folder at import time
             hub.HF_HUB_CACHE = self.env["HF_HUB_CACHE"]
@@ -300,6 +318,7 @@ class Sandbox:
         """Run autopilot.main() in this process for `loops` iterations with the fake clock."""
         module.MAX_LOOPS = loops
         module.time = clock
+        clock.mirror(self.fake / "clock.txt")
         try:
             module.main()
         except SystemExit as e:

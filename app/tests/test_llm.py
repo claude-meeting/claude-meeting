@@ -105,15 +105,15 @@ class OpenAIFormat(Base):
         # No call is made outside a meeting: the service is asked which models it has, which costs nothing.
         fake = self.service(status=401)
         model = self.llm.OpenAICompatible(fake.url, key="wrong", model="m")
-        self.assertEqual(model.problem(), "rejected")
+        self.assertEqual(model.problem(wait=True), "rejected")
         self.assertEqual((fake.probes, fake.requests), (["/v1/models"], []))
         fake.status = 200                                              # the user mended the key
-        self.assertIsNone(model.problem())
-        self.assertIsNone(model.problem())
+        self.assertIsNone(model.problem(wait=True))
+        self.assertIsNone(model.problem(wait=True))
         self.assertEqual(len(fake.probes), 2)                          # asked while in trouble, not for ever after
         quiet = self.service()
         quiet.has_models = False                                       # a service without that list says nothing
-        self.assertIsNone(self.llm.OpenAICompatible(quiet.url, model="m").problem())
+        self.assertIsNone(self.llm.OpenAICompatible(quiet.url, model="m").problem(wait=True))
 
     def test_calls_that_keep_failing_show_as_a_problem_for_a_while(self):
         # A wrong model name, a service that is down, a quota used up: only "openai failed" lines in the log before.
@@ -154,6 +154,24 @@ class OpenAIFormat(Base):
             model.complete("hi", "m", timeout=5)
         with self.assertRaises(self.llm.LLMError):
             self.llm.OpenAICompatible("").complete("hi", "m")
+
+    def test_asking_about_the_key_never_holds_up_the_caller(self):
+        # The engine's main loop asks every 30 s while a problem shows: a service that does not answer (10 s, a
+        # name that does not resolve: longer) must not hold it.
+        import socket
+        silent = socket.socket()
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)                                               # takes the connection, never answers
+        try:
+            model = self.llm.OpenAICompatible(f"http://127.0.0.1:{silent.getsockname()[1]}/v1", key="k", model="m")
+            t0 = time.time()
+            self.assertIsNone(model.problem())                         # not known yet
+            self.assertLess(time.time() - t0, 1)
+            self.assertTrue(model.checking())
+        finally:
+            silent.close()
+        model.probe.join()
+        self.assertFalse(model.checking())
 
     def test_what_is_missing_is_named(self):
         self.assertEqual(self.llm.OpenAICompatible("", model="m").problem(), "no_url")
@@ -241,11 +259,258 @@ class ClaudeCode(Base):
         self.assertEqual(list(reader), [])                             # closed under the reader: it ends, no error
 
     def test_sign_in(self):
-        self.assertIsNone(self.claude.problem())
+        self.assertIsNone(self.claude.problem(wait=True))
         self.sb.flag("claude-signed-out")
-        self.assertEqual(self.claude.problem(), "signed_out")
+        self.assertEqual(self.claude.problem(wait=True), "signed_out")
         self.assertEqual(self.llm.ClaudeCLI("/nonexistent/claude").problem(), "missing")
         self.assertEqual(self.llm.ClaudeCLI("").problem(), "missing")
+
+    def test_a_sign_in_that_expired_shows_although_auth_status_says_yes(self):
+        # 2026-11-20: Claude Code's sign-in expired; five meetings had no notes and nobody saw why.
+        self.assertIsNone(self.claude.problem())
+        self.sb.flag("overloaded")
+        for call in (lambda: self.claude.complete("x", "fake"), lambda: self.claude.complete("x", "fake", as_message=True)):
+            with self.assertRaises(self.llm.LLMError):
+                call()
+        self.assertIsNone(self.claude.problem())                            # busy, not signed out
+        self.sb.flag("overloaded", False)
+        self.sb.flag("auth-fails")
+        with self.assertRaises(self.llm.LLMError):
+            self.claude.complete("x", "fake")
+        self.assertEqual(self.claude.problem(), "signed_out")
+        self.claude.auth_failed = (time.time() - 3600, "signed_out")       # an hour later, nobody signed in
+        self.claude.probed[""] = time.time() - 3600
+        self.assertEqual(self.claude.problem(wait=True), "signed_out")     # still shown: not cleared by time
+        self.sb.flag("auth-fails", False)
+        self.claude.complete("x", "fake")                                  # signed in again: a call works
+        self.assertIsNone(self.claude.problem())
+
+    def test_a_refused_live_answer_counts_too(self):
+        self.sb.flag("auth-fails")
+        self.assertEqual(list(self.claude.stream("[其他人 A] 什麼是 gRPC", "fake")), [])
+        self.assertEqual(self.claude.problem(), "signed_out")
+
+    def test_the_long_lived_token_from_the_keychain(self):
+        self.assertEqual(self.llm.security(), str(FAKES_BIN / "security"))  # never the developer's keychain
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        self.claude.complete("x", "fake")
+        self.assertTrue(self.sb.claude_calls()[-1]["token"])               # handed to Claude Code
+        self.assertIsNone(self.claude.problem(wait=True))                   # tried with a short call: accepted
+        self.sb.flag("token-rejected")
+        fresh = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+        fresh.env()                                                         # a call waits for the first read
+        self.assertIsNone(fresh.problem())                                  # tried in the background: no wait
+        fresh.probe.join()
+        self.assertEqual(fresh.problem(), "token_rejected")                # auth status alone says yes
+        self.sb.flag("token-rejected", False)
+        fresh.complete("x", "fake")                                         # accepted again: a call worked
+        self.assertIsNone(fresh.problem())                                  # not an hour of a stale verdict
+        fresh._note("Invalid API key · Please run /login", "sk-ant-oat01-old")   # a call of a replaced token
+        self.assertIsNone(fresh.problem())
+        self.sb.flag("keychain-token", False)
+        fresh.token_read = 0
+        self.assertIsNone(fresh.problem(wait=True))                         # removed: Claude Code's own sign-in
+        self.assertFalse(self.sb.claude_calls()[-1]["token"])
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        fresh.token_read = 0
+        fresh.env(wait=True)
+        self.assertEqual(fresh.token, "sk-ant-oat01-test")
+        self.sb.flag("keychain-locked")                                    # just after a wake: no answer
+        fresh.token_read = 0
+        self.assertEqual(fresh.env(wait=True)["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-test")   # the one before
+        self.assertGreater(fresh.token_read + fresh.TOKEN_SECS - time.time(), 20)   # asked again later
+        first = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", first.env())          # never read: no token
+        self.assertGreater(first.token_read + first.TOKEN_SECS, time.time())   # asked again later, not each call
+
+    def test_a_keychain_that_never_answered_blames_no_sign_in(self):
+        self.sb.flag("keychain-locked")                                    # the engine started just after a wake
+        self.sb.flag("auth-fails")
+        claude = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+        with self.assertRaises(self.llm.LLMError):
+            claude.complete("x", "fake")                                    # without the token it may have
+        self.assertIsNone(claude.auth_failed)                               # not "signed out": nobody knows yet
+        self.assertLessEqual(claude.token_read + claude.TOKEN_SECS - time.time(), 30)   # asked again soon
+        self.sb.flag("keychain-locked", False)                              # it answers: there is no token
+        claude.token_read = 0
+        claude.env(wait=True)
+        with self.assertRaises(self.llm.LLMError):
+            claude.complete("x", "fake")
+        self.assertEqual(claude.problem(), "signed_out")                    # now the sign-in is to blame
+
+    def test_a_keychain_that_stays_locked_is_said(self):
+        # Locked for good: the lapsed sign-in must show all the same (the silent failure of 2026-11-20), and a
+        # token saved but unreadable is a problem of its own. It is asked less and less often (it may prompt).
+        self.sb.flag("keychain-locked")
+        self.sb.flag("auth-fails")
+        claude = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+        waits = []
+        for _ in range(claude.KEYCHAIN_TRIES):
+            claude.token_read = 0
+            claude.env(wait=True)
+            waits.append(round(claude.token_read + claude.TOKEN_SECS - time.time(), -1))
+        self.assertEqual(waits, [30, 120, 600])                             # backs off
+        with self.assertRaises(self.llm.LLMError):
+            claude.complete("x", "fake")
+        self.assertEqual(claude.problem(), "signed_out")                    # no longer hidden
+        mark = self.sb.home / ".config" / "meeting-copilot" / "claude-token-saved"
+        mark.touch()                                                        # Settings saved a token
+        self.assertEqual(claude.problem(), "keychain_locked")
+        self.sb.flag("keychain-locked", False)                              # unlocked: the token is read
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        claude.token_read = 0
+        claude.env(wait=True)
+        self.assertEqual((claude.token, claude.keychain_misses), ("sk-ant-oat01-test", 0))
+        self.assertNotEqual(claude.problem(), "keychain_locked")
+        self.sb.flag("keychain-token", False)                               # removed in Keychain Access
+        claude.token_read = 0
+        claude.env(wait=True)
+        self.assertFalse(mark.exists())                                     # the mark follows the keychain
+
+    def test_an_inherited_token_is_kept_unless_one_is_saved(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"CLAUDE_CODE_OAUTH_TOKEN": "inherited"}):
+            claude = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+            self.assertEqual(claude.env()["CLAUDE_CODE_OAUTH_TOKEN"], "inherited")   # none saved: left as it was
+            self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+            claude.token_read = 0
+            self.assertEqual(claude.env(wait=True)["CLAUDE_CODE_OAUTH_TOKEN"], "sk-ant-oat01-test")
+
+    def test_an_inherited_token_refused_is_no_sign_in_problem(self):
+        from unittest import mock
+        with mock.patch.dict("os.environ", {"CLAUDE_CODE_OAUTH_TOKEN": "inherited"}):
+            self.sb.flag("token-rejected")
+            claude = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+            with self.assertRaises(self.llm.LLMError):
+                claude.complete("x", "fake")
+            self.assertEqual(claude.problem(), "env_token_rejected")         # not "the token in Settings": none
+            if claude.probe:
+                claude.probe.join()
+
+    def test_a_refusal_is_tried_less_and_less_often(self):
+        self.sb.flag("auth-fails")
+        with self.assertRaises(self.llm.LLMError):
+            self.claude.complete("x", "fake")
+        self.claude.probed[""] = 0
+        self.assertEqual(self.claude.problem(wait=True), "signed_out")     # tried a minute on: refused again
+        self.claude.probed[""] = before = time.time() - 90
+        self.claude.problem()
+        self.assertEqual(self.claude.probed[""], before)                    # next in 5 minutes, not every minute
+        self.claude.retry_now()                                             # a meeting starts
+        self.claude.problem()
+        self.assertGreater(self.claude.probed[""], before)                  # tried again at once
+        self.claude.probe.join()
+        self.sb.flag("auth-fails", False)
+        self.claude.complete("x", "fake")                                   # a call works: from the start again
+        self.assertEqual(self.claude.retries, 0)
+
+    def test_only_a_refusal_puts_the_next_try_off(self):
+        self.sb.flag("auth-fails")
+        with self.assertRaises(self.llm.LLMError):
+            self.claude.complete("x", "fake")
+        self.sb.flag("auth-fails", False)
+        self.sb.flag("overloaded")                                          # the short call meets a busy service
+        self.claude.probed[""] = 0
+        self.assertEqual(self.claude.problem(wait=True), "signed_out")
+        self.assertEqual(self.claude.retries, 0)                            # not a refusal: next try at 1 minute
+
+    def test_a_keychain_given_up_on_is_not_looked_at_every_half_minute(self):
+        self.sb.flag("keychain-locked")
+        claude = self.llm.ClaudeCLI(str(FAKES_BIN / "claude"))
+        unsure = []
+        for _ in range(claude.KEYCHAIN_TRIES):
+            claude.token_read = 0
+            claude.env(wait=True)
+            unsure.append(claude.unsure())
+        self.assertEqual(unsure, [True, True, False])                       # the verdict stands after the last try
+
+    def test_a_check_ending_meanwhile_never_breaks_problem(self):
+        # The check's thread (or a call on another one) clears auth_failed whenever it ends: between two reads
+        # of it, problem() must not index a None (TypeError in the engine's main loop).
+        refused = (time.time(), "signed_out")
+
+        for token in ("", "sk-ant-oat01-test"):
+            for pattern in range(16):                                       # every order of set and cleared
+                class Racing(self.llm.ClaudeCLI):
+                    reads = [refused if pattern >> i & 1 else None for i in range(4)]
+
+                    @property
+                    def auth_failed(self):
+                        return self.reads.pop(0) if self.reads else None
+
+                    @auth_failed.setter
+                    def auth_failed(self, value):
+                        pass
+
+                claude = Racing(str(FAKES_BIN / "claude"), token=token or None)
+                claude.probed[token] = time.time()                          # just checked: nothing starts
+                self.assertIn(claude.problem(), ("signed_out", None), (token, pattern))
+
+    def test_a_sign_in_mended_shows_on_the_next_try(self):
+        self.sb.flag("auth-fails")
+        with self.assertRaises(self.llm.LLMError):
+            self.claude.complete("x", "fake")
+        self.assertEqual(self.claude.problem(), "signed_out")
+        if self.claude.probe:
+            self.claude.probe.join()                                        # the check that problem() started
+        self.sb.flag("auth-fails", False)                                   # the user signs in again
+        self.claude.probed[""] = time.time() - 360                          # the last try six minutes ago
+        self.claude.problem()                                               # tried again, in the background
+        self.assertIsNotNone(self.claude.probe)
+        self.claude.probe.join()
+        self.assertFalse(self.claude.checking())
+        self.assertIsNone(self.claude.problem())                            # its verdict, without a new wait
+
+    def test_slow_checks_never_hold_up_the_caller(self):
+        self.claude.env()                                                   # the first read, waited for once
+        self.sb.flag("claude-delay", text="2")                              # `claude auth status` takes 2 s
+        t0 = time.time()
+        self.assertIsNone(self.claude.problem())
+        self.assertLess(time.time() - t0, 1)
+        self.assertTrue(self.claude.checking())
+        self.sb.flag("keychain-delay", text="2")                            # so does the keychain
+        self.claude.token_read = 0
+        t0 = time.time()
+        self.claude.env()
+        self.assertLess(time.time() - t0, 1)
+        self.assertTrue(self.claude.reader.is_alive())
+        self.sb.flag("keychain-token", text="sk-ant-oat01-test\n")
+        self.claude.reader.join()
+        self.claude.probe.join()
+        self.assertEqual(self.claude.token, "sk-ant-oat01-test")            # read meanwhile, used from now on
+        self.assertIn("CLAUDE_CODE_OAUTH_TOKEN", self.claude.env())
+
+    def test_one_check_at_a_time_from_any_thread(self):
+        started, ends = [], threading.Event()
+
+        def before():
+            time.sleep(0.05)                                                # wide open between "idle?" and start
+            started.append(1)
+
+        threads = [threading.Thread(target=self.claude._start, args=(ends.wait,), kwargs={"before": before})
+                   for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        ends.set()
+        self.assertEqual(len(started), 1)
+
+    def test_a_stream_that_cannot_start(self):
+        import tempfile
+        from unittest import mock
+        opened = []
+        real = tempfile.TemporaryFile
+
+        def keep(*args, **kw):
+            opened.append(real(*args, **kw))
+            return opened[-1]
+
+        with mock.patch.object(tempfile, "TemporaryFile", keep):
+            with self.assertRaises(self.llm.LLMError):                      # what realtime catches
+                self.llm.ClaudeCLI(str(self.sb.root / "claude-gone")).stream("x", "fake")
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)                                   # its error file is not left open
 
 
 if __name__ == "__main__":

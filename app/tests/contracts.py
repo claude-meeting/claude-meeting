@@ -58,7 +58,15 @@ class MinutesCLI(unittest.TestCase):
         for key in ("recording", "processing"):                     # autopilot's st.get(...)
             self.assertIn(key, got)
             self.assertIsInstance(got[key], bool)
-        self.assertLessEqual({"recording", "processing"}, set(json.loads(fake("status").stdout)))
+        # What tells one recording from the next (minutes_start, recording_match): its own count, and its recorder.
+        self.assertIn("duration_secs", got)
+        self.assertTrue(got["duration_secs"] is None or isinstance(got["duration_secs"], (int, float)))
+        self.assertIn("pid", got)
+        self.assertTrue(got["pid"] is None or isinstance(got["pid"], int), got["pid"])
+        self.assertLessEqual({"recording", "processing", "pid", "duration_secs"},
+                             set(json.loads(fake("status").stdout)))
+        recording = json.loads(fake("status", state={"recording": True, "started": time.time() - 30}).stdout)
+        self.assertAlmostEqual(recording["duration_secs"], 30, delta=2)
 
     def test_jobs_are_a_list_with_the_fields_and_states_minutesjobs_reads(self):
         r = real("jobs", "--all", "--json", "--limit", "20")
