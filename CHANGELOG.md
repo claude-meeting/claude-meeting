@@ -2,7 +2,14 @@
 
 The project's public history starts here, with its first public release.
 
+## v0.1.23 (2026-11-29)
+
+- Same as v0.1.22, which was tagged but never released because a test needed a developer file that is not shipped;
+  this version only fixes that test.
+
 ## v0.1.22 (2026-11-29)
+
+(tagged, not released; see v0.1.23)
 
 - **Fewer of your lines cut mid-sentence or left as a word or two**: the live transcript ended a line after 0.4 s of
   silence, so every breath cut a sentence in two, and the short pieces were often misheard. On your microphone in a

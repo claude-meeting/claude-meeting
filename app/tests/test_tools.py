@@ -485,15 +485,19 @@ class WatchDownload(unittest.TestCase):
 
 
 class CodeSwitchEval(unittest.TestCase):
+    TOOL = APP / "eval" / "asr_codeswitch_eval.py"
+
     def test_an_unknown_meeting_language_is_refused_before_anything_runs(self):
         # A mistyped mode would run "auto" under another name (asr.Transcriber.set_language). It is refused before
         # anything heavy is imported: pyarrow (an extra install for this tool only), numpy, the models; here none
         # of them can be imported at all.
+        if not self.TOOL.exists():
+            self.skipTest("app/eval/asr_codeswitch_eval.py is not here (a developer evaluation, not in every copy)")
         blocked = Path(tempfile.mkdtemp())
         for name in ("pyarrow", "numpy", "opencc", "soundfile", "mlx", "mlx_audio"):
             (blocked / f"{name}.py").write_text(f"raise ImportError('{name} is not installed')\n")
         env = {**os.environ, "PYTHONPATH": str(blocked)}
-        r = subprocess.run([sys.executable, "-S", str(APP / "eval" / "asr_codeswitch_eval.py"), "/nonexistent.parquet",
+        r = subprocess.run([sys.executable, "-S", str(self.TOOL), "/nonexistent.parquet",
                             "--meeting-language", "zh,mixd"], capture_output=True, text=True, timeout=120, env=env)
         self.assertEqual(r.returncode, 2, r.stderr[-500:])
         self.assertIn("unknown --meeting-language mixd", r.stderr)
